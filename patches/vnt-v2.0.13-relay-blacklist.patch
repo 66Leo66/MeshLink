@@ -1,0 +1,88 @@
+diff --git a/vnt-core/src/api/mod.rs b/vnt-core/src/api/mod.rs
+index d159a4a..c0b9ce5 100644
+--- a/vnt-core/src/api/mod.rs
++++ b/vnt-core/src/api/mod.rs
+@@ -65,6 +65,18 @@ impl VntApi {
+     pub fn route_table(&self) -> Vec<(Ipv4Addr, Vec<Route>)> {
+         self.app_state.route_table.route_table()
+     }
++    /// Returns the directly connected peer IP that owns a physical RouteKey.
++    pub fn route_owner(&self, route_key: &rustp2p_core::route_table::RouteKey) -> Option<Ipv4Addr> {
++        self.app_state.route_table.route_owner(route_key)
++    }
++    /// Sets peers disallowed from acting as transit relays (direct traffic remains allowed).
++    pub fn set_disallowed_relay_peers(&self, peers: std::collections::HashSet<Ipv4Addr>) {
++        self.app_state.route_table.set_disallowed_relay_peers(peers);
++    }
++    /// Returns the currently disallowed relay peer IPs.
++    pub fn disallowed_relay_peers(&self) -> std::collections::HashSet<Ipv4Addr> {
++        self.app_state.route_table.disallowed_relay_peers()
++    }
+     /// Returns identities learned from direct handshakes and Gossip
+     /// announcements. Entries disappear with their last route.
+     pub fn gossip_node_list(&self) -> Vec<ApiNodeInfo> {
+diff --git a/vnt-core/src/tunnel_core/p2p/route_table.rs b/vnt-core/src/tunnel_core/p2p/route_table.rs
+index acf8c95..d9157e2 100644
+--- a/vnt-core/src/tunnel_core/p2p/route_table.rs
++++ b/vnt-core/src/tunnel_core/p2p/route_table.rs
+@@ -133,6 +133,9 @@ struct RouteState {
+     /// One peer may own several RouteKeys, so suppression must not be keyed by
+     /// the physical route itself.
+     unreachable_paths: HashMap<(Ipv4Addr, Ipv4Addr), Instant>,
++    /// Client-side relay blacklist: peers allowed for direct (metric == 1)
++    /// traffic but excluded from relaying traffic (metric > 1) to other peers.
++    disallowed_relay_peers: HashSet<Ipv4Addr>,
+ }
+ 
+ impl Default for RouteTable {
+@@ -312,6 +315,16 @@ impl RouteTable {
+             .copied()
+     }
+ 
++    /// Sets the client-side disallowed relay peers. Direct (metric == 1) routes
++    /// to these peers stay usable; relay (metric > 1) routes through them are skipped.
++    pub fn set_disallowed_relay_peers(&self, peers: HashSet<Ipv4Addr>) {
++        self.inner.state.write().disallowed_relay_peers = peers;
++    }
++
++    pub fn disallowed_relay_peers(&self) -> HashSet<Ipv4Addr> {
++        self.inner.state.read().disallowed_relay_peers.clone()
++    }
++
+     pub fn suppress_path(&self, destination: Ipv4Addr, next_hop: Ipv4Addr) {
+         self.inner
+             .suppress_path(destination, next_hop, Instant::now());
+@@ -371,6 +384,9 @@ impl RouteTable {
+                     .iter()
+                     .filter_map(|route| {
+                         let owner = state.route_key_owner.get(&route.route_key()).copied()?;
++                        if !route.is_direct() && state.disallowed_relay_peers.contains(&owner) {
++                            return None;
++                        }
+                         (!is_suppressed(&state, *destination, owner, now))
+                             .then_some((owner, *route))
+                     })
+@@ -461,6 +477,11 @@ impl RouteTableInner {
+                 if owner.is_some() && owner == excluded_owner {
+                     return false;
+                 }
++                if !route.is_direct()
++                    && owner.is_some_and(|next_hop| state.disallowed_relay_peers.contains(&next_hop))
++                {
++                    return false;
++                }
+                 owner.is_none_or(|next_hop| !is_suppressed(&state, *id, next_hop, now))
+             })
+             .copied()
+@@ -504,7 +525,10 @@ impl RouteTableInner {
+         let mut selected = None;
+ 
+         for (peer, routes) in &state.route_table {
+-            if excluded_owner == Some(*peer) || is_suppressed(&state, destination, *peer, now) {
++            if excluded_owner == Some(*peer)
++                || (*peer != destination && state.disallowed_relay_peers.contains(peer))
++                || is_suppressed(&state, destination, *peer, now)
++            {
+                 continue;
+             }
+             let Some(route) = routes

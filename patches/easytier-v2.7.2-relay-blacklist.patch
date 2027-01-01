@@ -1,0 +1,327 @@
+diff --git a/easytier-core/src/peers/peer_manager.rs b/easytier-core/src/peers/peer_manager.rs
+index 112b312..7269a44 100644
+--- a/easytier-core/src/peers/peer_manager.rs
++++ b/easytier-core/src/peers/peer_manager.rs
+@@ -1289,6 +1289,21 @@ impl PeerManagerCore {
+         self.get_route().list_routes().await
+     }
+ 
++    pub async fn set_disallowed_relay_peers(&self, peers: BTreeSet<PeerId>) {
++        self.get_route().set_disallowed_relay_peers(peers).await;
++    }
++
++    pub async fn disallowed_relay_peers(&self) -> BTreeSet<PeerId> {
++        self.get_route().disallowed_relay_peers().await
++    }
++
++    pub async fn list_route_paths(
++        &self,
++        policy: crate::peers::route::NextHopPolicy,
++    ) -> std::collections::HashMap<PeerId, Vec<PeerId>> {
++        self.get_route().list_route_paths(policy).await
++    }
++
+     pub async fn list_public_ipv6_routes(&self) -> BTreeSet<cidr::Ipv6Inet> {
+         self.get_route().list_public_ipv6_routes().await
+     }
+diff --git a/easytier-core/src/peers/route/graph_algo.rs b/easytier-core/src/peers/route/graph_algo.rs
+index 333bcf5..6db170e 100644
+--- a/easytier-core/src/peers/route/graph_algo.rs
++++ b/easytier-core/src/peers/route/graph_algo.rs
+@@ -59,12 +59,32 @@ impl<K: PartialOrd, T> Ord for MinScored<K, T> {
+ }
+ 
+ pub type DijkstraResult<K, NodeId> = (HashMap<NodeId, K>, HashMap<NodeId, (NodeId, usize)>);
++pub type DijkstraPathResult<K, NodeId> = (
++    HashMap<NodeId, K>,
++    HashMap<NodeId, (NodeId, usize)>,
++    HashMap<NodeId, NodeId>,
++);
+ 
+ pub fn dijkstra_with_first_hop<G, F, K>(
+     graph: G,
+     start: G::NodeId,
+-    mut edge_cost: F,
++    edge_cost: F,
+ ) -> DijkstraResult<K, G::NodeId>
++where
++    G: IntoEdges + Visitable,
++    G::NodeId: Eq + Hash + Clone,
++    F: FnMut(G::EdgeRef) -> K,
++    K: Measure + Copy,
++{
++    let (scores, first_hop, _) = dijkstra_with_paths(graph, start, edge_cost);
++    (scores, first_hop)
++}
++
++pub fn dijkstra_with_paths<G, F, K>(
++    graph: G,
++    start: G::NodeId,
++    mut edge_cost: F,
++) -> DijkstraPathResult<K, G::NodeId>
+ where
+     G: IntoEdges + Visitable,
+     G::NodeId: Eq + Hash + Clone,
+@@ -74,6 +94,7 @@ where
+     let mut visited = graph.visit_map();
+     let mut scores = HashMap::new();
+     let mut first_hop = HashMap::new();
++    let mut preds = HashMap::new();
+     let mut visit_next = BinaryHeap::new();
+     let zero_score = K::default();
+     scores.insert(start, zero_score);
+@@ -102,6 +123,7 @@ where
+                             first_hop[&node]
+                         };
+                         first_hop.insert(next, (hop.0, hop.1 + 1));
++                        preds.insert(next, node);
+                     }
+                 }
+                 Vacant(ent) => {
+@@ -113,13 +135,14 @@ where
+                         first_hop[&node]
+                     };
+                     first_hop.insert(next, (hop.0, hop.1 + 1));
++                    preds.insert(next, node);
+                 }
+             }
+         }
+         visited.visit(node);
+     }
+ 
+-    (scores, first_hop)
++    (scores, first_hop, preds)
+ }
+ 
+ #[cfg(test)]
+diff --git a/easytier-core/src/peers/route/mod.rs b/easytier-core/src/peers/route/mod.rs
+index 30645f3..e243b21 100644
+--- a/easytier-core/src/peers/route/mod.rs
++++ b/easytier-core/src/peers/route/mod.rs
+@@ -183,6 +183,19 @@ pub trait Route {
+ 
+     async fn set_route_cost_fn(&self, _cost_fn: RouteCostCalculator) {}
+ 
++    async fn set_disallowed_relay_peers(&self, _peers: BTreeSet<PeerId>) {}
++
++    async fn disallowed_relay_peers(&self) -> BTreeSet<PeerId> {
++        BTreeSet::new()
++    }
++
++    async fn list_route_paths(
++        &self,
++        _policy: NextHopPolicy,
++    ) -> std::collections::HashMap<PeerId, Vec<PeerId>> {
++        std::collections::HashMap::new()
++    }
++
+     async fn get_peer_info(&self, peer_id: PeerId) -> Option<RoutePeerInfo>;
+ 
+     async fn get_peer_identity(&self, peer_id: PeerId) -> Option<RoutePeerIdentity>;
+diff --git a/easytier-core/src/peers/route/peer_ospf_route.rs b/easytier-core/src/peers/route/peer_ospf_route.rs
+index 151dfcc..fcf553a 100644
+--- a/easytier-core/src/peers/route/peer_ospf_route.rs
++++ b/easytier-core/src/peers/route/peer_ospf_route.rs
+@@ -73,7 +73,7 @@ use crate::{
+ use super::{
+     DefaultRouteCostCalculator, ForeignNetworkRouteInfoMap, NextHopPolicy, Route,
+     RouteCostCalculator, RouteCostCalculatorInterface, RouteInterfaceBox, RoutePeerIdentity,
+-    graph_algo::dijkstra_with_first_hop,
++    graph_algo::dijkstra_with_paths,
+     route_peer_wire::{
+         self, RawRoutePeerInfo, extract_route_peer_infos, patch_credential_route_peer_info,
+         raw_credential_bytes, raw_route_peer_info,
+@@ -216,6 +216,9 @@ pub struct OspfRouteTable {
+     // selected next hops and path metrics differ.
+     least_cost_next_hops: NextHopMap,
+     suppressed_peer_ids: DashMap<PeerId, ()>,
++    disallowed_relay_peers: DashMap<PeerId, ()>,
++    least_hop_paths: DashMap<PeerId, (Version, Vec<PeerId>)>,
++    least_cost_paths: DashMap<PeerId, (Version, Vec<PeerId>)>,
+     ipv4_peer_id_map: DashMap<Ipv4Addr, PeerIdVersion>,
+     ipv6_peer_id_map: DashMap<Ipv6Addr, PeerIdVersion>,
+     cidr_peer_id_map: ArcSwap<PrefixMap<Ipv4Cidr, PeerIdVersion>>,
+@@ -230,6 +233,9 @@ impl OspfRouteTable {
+             next_hop_map: DashMap::with_shard_amount(small_map_shard_amount()),
+             least_cost_next_hops: DashMap::with_shard_amount(small_map_shard_amount()),
+             suppressed_peer_ids: DashMap::with_shard_amount(small_map_shard_amount()),
++            disallowed_relay_peers: DashMap::with_shard_amount(small_map_shard_amount()),
++            least_hop_paths: DashMap::with_shard_amount(small_map_shard_amount()),
++            least_cost_paths: DashMap::with_shard_amount(small_map_shard_amount()),
+             ipv4_peer_id_map: DashMap::with_shard_amount(small_map_shard_amount()),
+             ipv6_peer_id_map: DashMap::with_shard_amount(small_map_shard_amount()),
+             cidr_peer_id_map: ArcSwap::new(Arc::new(PrefixMap::new())),
+@@ -238,6 +244,40 @@ impl OspfRouteTable {
+         }
+     }
+ 
++    pub fn set_disallowed_relay_peers(&self, peers: BTreeSet<PeerId>) {
++        self.disallowed_relay_peers
++            .retain(|peer_id, _| peers.contains(peer_id));
++        for peer_id in peers {
++            self.disallowed_relay_peers.insert(peer_id, ());
++        }
++    }
++
++    pub fn disallowed_relay_peers(&self) -> BTreeSet<PeerId> {
++        self.disallowed_relay_peers
++            .iter()
++            .map(|entry| *entry.key())
++            .collect()
++    }
++
++    pub fn list_route_paths(&self, policy: NextHopPolicy) -> HashMap<PeerId, Vec<PeerId>> {
++        let cur_version = self.next_hop_map_version.get();
++        let map = match policy {
++            NextHopPolicy::LeastHop => &self.least_hop_paths,
++            NextHopPolicy::LeastCost => &self.least_cost_paths,
++        };
++        map.iter()
++            .filter_map(|entry| {
++                let dst = *entry.key();
++                let (ver, ref path) = *entry.value();
++                if ver >= cur_version && !self.suppressed_peer_ids.contains_key(&dst) {
++                    Some((dst, path.clone()))
++                } else {
++                    None
++                }
++            })
++            .collect()
++    }
++
+     pub fn get_next_hop(&self, dst_peer_id: PeerId) -> Option<OspfNextHopInfo> {
+         self.get_next_hop_with_policy(dst_peer_id, NextHopPolicy::LeastHop)
+     }
+@@ -318,6 +358,7 @@ impl OspfRouteTable {
+         snapshot: &OspfRouteSnapshot,
+         lookup: &OspfRouteSnapshotLookup<'_>,
+         cost_calc: &T,
++        disallowed_relay_peers: &DashMap<PeerId, ()>,
+     ) -> (PeerGraph, NodeIndex) {
+         let mut graph = PeerGraph::with_capacity(snapshot.peer_infos.len(), 0);
+         let mut peer_id_to_node_index =
+@@ -341,7 +382,10 @@ impl OspfRouteTable {
+             let src_peer_id = graph[src];
+             let flags = lookup.feature_flags(src_peer_id);
+             has_overlay |= flags.overlay_owner_peer_id.is_some();
+-            if src_peer_id != my_peer_id && snapshot.suppressed_peer_ids.contains(&src_peer_id) {
++            if src_peer_id != my_peer_id
++                && (snapshot.suppressed_peer_ids.contains(&src_peer_id)
++                    || disallowed_relay_peers.contains_key(&src_peer_id))
++            {
+                 continue;
+             }
+             let Some(connections) = lookup.conn_map.get(&src_peer_id) else {
+@@ -398,6 +442,10 @@ impl OspfRouteTable {
+             hops.retain(|_, v| v.version >= cur_version);
+             shrink_dashmap(hops, None);
+         }
++        for paths in [&self.least_hop_paths, &self.least_cost_paths] {
++            paths.retain(|_, (v, _)| *v >= cur_version);
++            shrink_dashmap(paths, None);
++        }
+         self.peer_infos.retain(|k, _| {
+             // remove peer info for peers we cannot forward to.
+             self.peer_reachable(*k)
+@@ -463,6 +511,7 @@ impl OspfRouteTable {
+         // Step 3: second Dijkstra on subgraph, choose least-cost among shortest-hop paths.
+         Self::gen_next_hop_map_with_least_cost(
+             &self.next_hop_map,
++            &self.least_hop_paths,
+             &subgraph,
+             &start_node_idx.unwrap(),
+             version,
+@@ -471,6 +520,7 @@ impl OspfRouteTable {
+ 
+     fn gen_next_hop_map_with_least_cost(
+         hops: &NextHopMap,
++        paths: &DashMap<PeerId, (Version, Vec<PeerId>)>,
+         graph: &PeerGraph,
+         start_node: &NodeIndex,
+         version: Version,
+@@ -483,7 +533,7 @@ impl OspfRouteTable {
+             );
+             return;
+         }
+-        let (costs, next_hops) = dijkstra_with_first_hop(graph, *start_node, |e| *e.weight());
++        let (costs, next_hops, preds) = dijkstra_with_paths(graph, *start_node, |e| *e.weight());
+ 
+         for (dst, (next_hop, path_len)) in next_hops.iter() {
+             let info = OspfNextHopInfo {
+@@ -500,6 +550,29 @@ impl OspfRouteTable {
+                     }
+                 })
+                 .or_insert(info);
++
++            let mut chain = Vec::new();
++            let mut cur = *dst;
++            chain.push(*graph.node_weight(cur).unwrap());
++            let mut guard = graph.node_count();
++            while cur != *start_node && guard > 0 {
++                guard -= 1;
++                if let Some(&prev) = preds.get(&cur) {
++                    chain.push(*graph.node_weight(prev).unwrap());
++                    cur = prev;
++                } else {
++                    break;
++                }
++            }
++            chain.reverse();
++            paths
++                .entry(dst_peer_id)
++                .and_modify(|x| {
++                    if x.0 < version {
++                        *x = (version, chain.clone());
++                    }
++                })
++                .or_insert((version, chain));
+         }
+     }
+ 
+@@ -521,8 +594,13 @@ impl OspfRouteTable {
+             .collect::<Vec<_>>();
+ 
+         // build next hop map
+-        let (graph, start_node) =
+-            Self::build_peer_graph_from_snapshot(my_peer_id, snapshot, &lookup, cost_calc);
++        let (graph, start_node) = Self::build_peer_graph_from_snapshot(
++            my_peer_id,
++            snapshot,
++            &lookup,
++            cost_calc,
++            &self.disallowed_relay_peers,
++        );
+ 
+         if graph.node_count() == 0 {
+             tracing::warn!("no peer in graph, cannot build next hop map");
+@@ -554,6 +632,7 @@ impl OspfRouteTable {
+ 
+         Self::gen_next_hop_map_with_least_cost(
+             &self.least_cost_next_hops,
++            &self.least_cost_paths,
+             &graph,
+             &start_node,
+             version,
+@@ -4776,6 +4855,22 @@ impl Route for PeerRoute {
+         self.service_impl.update_route_table();
+     }
+ 
++    async fn set_disallowed_relay_peers(&self, peers: BTreeSet<PeerId>) {
++        self.service_impl
++            .route_table
++            .set_disallowed_relay_peers(peers);
++        self.service_impl.synced_route_info.version.inc();
++        self.service_impl.update_route_table();
++    }
++
++    async fn disallowed_relay_peers(&self) -> BTreeSet<PeerId> {
++        self.service_impl.route_table.disallowed_relay_peers()
++    }
++
++    async fn list_route_paths(&self, policy: NextHopPolicy) -> HashMap<PeerId, Vec<PeerId>> {
++        self.service_impl.route_table.list_route_paths(policy)
++    }
++
+     async fn dump(&self) -> String {
+         format!("{:#?}", self)
+     }
