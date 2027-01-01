@@ -33,8 +33,10 @@ Share one `meshlink://v1/...` invite link or hosted config URL — friends downl
 
 1. Download **`MeshLink-windows-x86_64.exe`** from the latest GitHub Release or Actions artifact.
 2. Run it (accept the Windows Administrator prompt required for virtual network adapters).
-3. Paste the `meshlink://v1/...` invite link or hosted config URL from your host.
-4. Click **Connect**.
+3. On **Home**, paste the `meshlink://v1/...` invite link or hosted config URL from your host.
+4. Click **Connect**. MeshLink saves the network so you can reconnect without the invite. To save a network without switching, use **Networks → Import** instead.
+
+Once connected, copy your virtual IP or open a peer to inspect both routes. If a hosted update needs a reconnect, your current game connection stays in place until you choose to reconnect.
 
 ## Hosted Configuration Example (TOML)
 

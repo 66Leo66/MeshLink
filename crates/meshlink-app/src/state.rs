@@ -1,12 +1,13 @@
 use crate::i18n::{self, ResolvedLang, Strings};
 use meshlink_core::{
-    AppConfig, ConnectionState, EngineKind, HostedSyncStatus, IncomingIperf3Request,
+    AppConfig, ConnectionState, EngineKind, HostedSyncStatus, IncomingIperf3Request, MeshProfile,
     MeshSnapshot, NodeInfo, SpeedtestDirection, SpeedtestProtocol, SpeedtestSample,
     SpeedtestSummary, ThemeMode,
 };
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::net::Ipv4Addr;
 use std::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 pub const MAX_MESH_HISTORY: usize = 60;
 pub const MAX_PEER_HISTORY: usize = 45;
@@ -39,7 +40,32 @@ pub enum NodesTab {
 #[derive(Debug, Clone)]
 pub struct PendingIperf3Prompt {
     pub request: IncomingIperf3Request,
-    pub seconds_left: u32,
+    pub deadline: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsPage {
+    #[default]
+    General,
+    Network,
+    Logs,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ProfilePage {
+    #[default]
+    List,
+    Import,
+    Create,
+    Details(String),
+}
+
+/// 连接建立时的快照，不能随托管配置更新或设置编辑而改变。
+#[derive(Debug, Clone)]
+pub struct Session {
+    pub profile: MeshProfile,
+    pub rpc_port: u16,
+    pub broadcast: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -53,6 +79,10 @@ pub struct SpeedtestUiState {
     pub parallel_streams: u32,
     pub udp_mbps: u32,
     pub running: bool,
+    pub history_open: bool,
+    pub chart_open: bool,
+    pub advanced: bool,
+    pub error: Option<String>,
     pub status_text: String,
     pub samples: Vec<SpeedtestSample>,
     pub latest_result: Option<SpeedtestSummary>,
@@ -62,7 +92,7 @@ impl Default for SpeedtestUiState {
     fn default() -> Self {
         Self {
             target_peer_ip: String::new(),
-            manual_addr: "127.0.0.1:5201".to_string(),
+            manual_addr: String::new(),
             use_manual: false,
             protocol: SpeedtestProtocol::Tcp,
             direction: SpeedtestDirection::Upload,
@@ -70,6 +100,10 @@ impl Default for SpeedtestUiState {
             parallel_streams: 1,
             udp_mbps: 50,
             running: false,
+            history_open: false,
+            chart_open: false,
+            advanced: false,
+            error: None,
             status_text: "Ready".to_string(),
             samples: Vec::new(),
             latest_result: None,
@@ -85,7 +119,7 @@ pub struct ProfileFormState {
     pub manual_network: String,
     pub manual_secret: String,
     pub manual_server: String,
-    pub last_generated_invite: String,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -98,7 +132,17 @@ pub struct AppState {
     pub hosted_status: HostedSyncStatus,
     pub node_filter: String,
     pub selected_node_id: Option<String>,
-    pub quick_invite_input: String,
+    pub peer_from_home: bool,
+    pub preferences_dirty: bool,
+    pub settings_page: SettingsPage,
+    pub profile_page: ProfilePage,
+    pub joining: bool,
+    pub import_task: Option<CancellationToken>,
+    pub sync_scope: CancellationToken,
+    pub session: Option<Session>,
+    pub switch_after_disconnect: Option<String>,
+    pub save_failed: bool,
+    pub relay_pending: Option<String>,
     pub speedtest: SpeedtestUiState,
     pub profile_form: ProfileFormState,
     pub incoming_prompt: Option<PendingIperf3Prompt>,
@@ -106,7 +150,6 @@ pub struct AppState {
     pub toast_queue: Vec<(String, bool)>,
     pub local_virtual_ip: Option<Ipv4Addr>,
     pub disallowed_relays: BTreeSet<String>,
-    pub status_message: String,
     pub ping_in_flight: Option<String>,
     pub sync_in_flight: bool,
     pub mesh_history: VecDeque<MetricPoint>,
@@ -140,7 +183,17 @@ impl AppState {
             hosted_status: HostedSyncStatus::NotHosted,
             node_filter: String::new(),
             selected_node_id: None,
-            quick_invite_input: String::new(),
+            peer_from_home: false,
+            preferences_dirty: false,
+            settings_page: SettingsPage::General,
+            profile_page: ProfilePage::List,
+            joining: false,
+            import_task: None,
+            sync_scope: CancellationToken::new(),
+            session: None,
+            switch_after_disconnect: None,
+            save_failed: false,
+            relay_pending: None,
             speedtest,
             profile_form: ProfileFormState::default(),
             incoming_prompt: None,
@@ -148,7 +201,6 @@ impl AppState {
             toast_queue: Vec::new(),
             local_virtual_ip: None,
             disallowed_relays,
-            status_message: initial_strings.status_disconnected.to_string(),
             ping_in_flight: None,
             sync_in_flight: false,
             mesh_history: VecDeque::with_capacity(MAX_MESH_HISTORY),
@@ -213,8 +265,10 @@ impl AppState {
             } else {
                 (0.0, 0.0)
             };
-            self.prev_peer_bytes
-                .insert(node.id.clone(), (node.traffic.tx_bytes, node.traffic.rx_bytes));
+            self.prev_peer_bytes.insert(
+                node.id.clone(),
+                (node.traffic.tx_bytes, node.traffic.rx_bytes),
+            );
             node.traffic.tx_bps = tx_bps.round() as u64;
             node.traffic.rx_bps = rx_bps.round() as u64;
 
@@ -258,18 +312,96 @@ impl AppState {
         }
     }
 
+    pub fn navigate(&mut self, page: Page) {
+        self.page = page;
+        self.peer_from_home = false;
+        self.selected_node_id = None;
+        self.settings_page = SettingsPage::General;
+        self.profile_page = ProfilePage::List;
+        self.speedtest.history_open = false;
+        self.speedtest.chart_open = false;
+        self.joining = false;
+        self.cancel_import();
+        self.profile_form.error = None;
+    }
+
+    pub fn cancel_import(&mut self) {
+        if let Some(task) = self.import_task.take() {
+            task.cancel();
+        }
+    }
+
+    pub fn reset_sync(&mut self) {
+        self.sync_scope.cancel();
+        self.sync_scope = CancellationToken::new();
+        self.sync_in_flight = false;
+        self.hosted_status = HostedSyncStatus::NotHosted;
+    }
+
+    pub fn current_profile(&self) -> Option<&MeshProfile> {
+        self.session
+            .as_ref()
+            .map(|session| &session.profile)
+            .or_else(|| self.config.active_profile())
+    }
+
     pub fn active_profile_name(&self) -> &str {
-        self.config
-            .active_profile()
+        self.current_profile()
             .map(|p| p.remote.name.as_str())
             .unwrap_or_else(|| self.strings().no_network_selected)
     }
 
-    pub fn active_engine(&self) -> EngineKind {
-        self.config
-            .active_profile()
-            .map(|p| p.effective_engine())
-            .unwrap_or(EngineKind::EasyTier)
+    pub fn rpc_port(&self) -> u16 {
+        self.session
+            .as_ref()
+            .map_or(self.config.preferences.rpc_port, |s| s.rpc_port)
+    }
+
+    pub fn needs_reconnect(&self) -> bool {
+        let (Some(session), Some(saved)) = (&self.session, self.config.active_profile()) else {
+            return false;
+        };
+        let old = &session.profile.remote;
+        let new = &saved.remote;
+        session.rpc_port != self.config.preferences.rpc_port
+            || session.broadcast != self.config.preferences.lan_broadcast_forward
+            || session.profile.effective_engine() != saved.effective_engine()
+            || old.name != new.name
+            || old.easytier != new.easytier
+            || old.vnt != new.vnt
+    }
+
+    pub fn ready(&self) -> bool {
+        self.connection.is_connected() && self.local_virtual_ip.is_some()
+    }
+
+    pub fn connection_label(&self) -> &'static str {
+        let s = self.strings();
+        if self.connection.is_connected() && !self.ready() {
+            s.tr("正在获取虚拟 IP…", "Waiting for an IP…")
+        } else {
+            s.connection_label(&self.connection)
+        }
+    }
+
+    pub fn reset_session(&mut self) {
+        self.session = None;
+        self.local_virtual_ip = None;
+        self.snapshot = MeshSnapshot::default();
+        self.selected_node_id = None;
+        self.node_filter.clear();
+        self.ping_in_flight = None;
+        self.relay_pending = None;
+        self.incoming_prompt = None;
+        self.speedtest.target_peer_ip.clear();
+        if !self.speedtest.use_manual {
+            self.speedtest.running = false;
+            self.speedtest.status_text.clear();
+            self.speedtest.error = None;
+            self.speedtest.latest_result = None;
+            self.speedtest.samples.clear();
+        }
+        self.clear_metrics();
     }
 
     pub fn theme_mode(&self) -> ThemeMode {
@@ -316,7 +448,10 @@ impl AppState {
 
     pub fn selected_node(&self) -> Option<&NodeInfo> {
         let id = self.selected_node_id.as_deref()?;
-        self.snapshot.nodes.iter().find(|n| n.id == id)
+        self.snapshot
+            .nodes
+            .iter()
+            .find(|n| !n.is_self && n.id == id)
     }
 
     pub fn filtered_nodes(&self) -> Vec<&NodeInfo> {
@@ -325,6 +460,9 @@ impl AppState {
             .nodes
             .iter()
             .filter(|n| {
+                if n.is_self {
+                    return false;
+                }
                 if q.is_empty() {
                     return true;
                 }
@@ -337,6 +475,23 @@ impl AppState {
             })
             .collect()
     }
+}
+
+pub fn parse_test_address(input: &str) -> Option<(String, u16)> {
+    let input = input.trim();
+    let (host, port) = match input.rsplit_once(':') {
+        Some((host, port)) => (host, port.parse::<u16>().ok()?),
+        None => (input, 5201),
+    };
+    if port == 0
+        || host.is_empty()
+        || host
+            .chars()
+            .any(|c| c.is_whitespace() || "/:@?#".contains(c))
+    {
+        return None;
+    }
+    Some((host.to_string(), port))
 }
 
 pub fn format_bytes(bytes: u64) -> String {

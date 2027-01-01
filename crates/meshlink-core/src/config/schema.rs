@@ -216,11 +216,7 @@ impl HostedConfig {
                 .as_ref()
                 .map(|c| c.network_secret.as_str())
                 .unwrap_or(""),
-            EngineKind::Vnt => self
-                .vnt
-                .as_ref()
-                .map(|c| c.password.as_str())
-                .unwrap_or(""),
+            EngineKind::Vnt => self.vnt.as_ref().map(|c| c.password.as_str()).unwrap_or(""),
         }
     }
 
@@ -389,6 +385,8 @@ pub struct AppPreferences {
     pub theme: ThemeMode,
     #[serde(default)]
     pub minimize_to_tray: bool,
+    #[serde(default)]
+    pub close_behavior_chosen: bool,
     #[serde(default = "default_true")]
     pub lan_broadcast_forward: bool,
     #[serde(default = "default_rpc_port")]
@@ -404,6 +402,7 @@ impl Default for AppPreferences {
             language: Language::Auto,
             theme: ThemeMode::Dark,
             minimize_to_tray: false,
+            close_behavior_chosen: false,
             lan_broadcast_forward: true,
             rpc_port: DEFAULT_RPC_PORT,
             auto_apply_hosted_updates: true,

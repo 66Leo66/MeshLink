@@ -39,7 +39,7 @@ jobs:
 
       - name: Build MeshLink release binary
         shell: pwsh
-        run: cargo build --release -p meshlink-app --bin meshlink
+        run: cargo build --locked --release -p meshlink-app --bin meshlink
 
       - name: Prepare release artifacts
         shell: pwsh

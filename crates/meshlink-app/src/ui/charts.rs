@@ -3,15 +3,14 @@ use crate::state::{MetricPoint, format_latency, format_loss, format_speed};
 use crate::theme::ACCENT_CYAN;
 use crate::ui::rgb;
 use cpui::{
-    Color, ColorStop, FillRule, GradientShape, LineCap, Path, Rect, Sizing, StrokeStyle, Tone, Ui,
+    Color, ColorStop, FillRule, GradientShape, LineCap, Path, Rect, Sizing, StrokeStyle, Ui,
 };
 use meshlink_core::SpeedtestSample;
 use std::collections::VecDeque;
 
-const UPLOAD_RGB: (u8, u8, u8) = (52, 211, 153);   // emerald
 const DOWNLOAD_RGB: (u8, u8, u8) = (56, 189, 248); // sky cyan
-const LOSS_RGB: (u8, u8, u8) = (248, 113, 113);    // coral red
-const AMBER_RGB: (u8, u8, u8) = (251, 191, 36);    // warm amber
+const LOSS_RGB: (u8, u8, u8) = (248, 113, 113); // coral red
+const AMBER_RGB: (u8, u8, u8) = (251, 191, 36); // warm amber
 
 /// Builds a smooth quadratic-midpoint stroke path and a matching closed area fill path.
 fn build_smooth_paths(points: &[(f32, f32)], baseline_y: f32) -> Option<(Path, Path)> {
@@ -105,18 +104,23 @@ pub fn render_traffic_card(
     let pad = if compact { 12.0 } else { 16.0 };
     let height = if compact { 74.0 } else { 112.0 };
     let peak_label = format!("{} {}", s.chart_peak_prefix, format_speed(peak_bps));
+    let t = ui.theme();
+    let upload = t.success;
+    let download = if t.is_dark() {
+        rgb(DOWNLOAD_RGB)
+    } else {
+        Color::hex(0x0a6ca0)
+    };
 
     ui.card().w_fill().p(pad).gap(8).children(|ui| {
         ui.row().w_fill().items_center().gap(10).children(|ui| {
-            ui.text(title)
-                .text_sm()
-                .font_weight(cpui::FontWeight::BOLD);
+            ui.text(title).text_sm().font_weight(cpui::FontWeight::BOLD);
             ui.text(format!("↑ {}", format_speed(latest.upload_bps)))
                 .text_sm()
-                .text_color(rgb(UPLOAD_RGB));
+                .text_color(upload);
             ui.text(format!("↓ {}", format_speed(latest.download_bps)))
                 .text_sm()
-                .text_color(rgb(DOWNLOAD_RGB));
+                .text_color(download);
             ui.spacer();
             if !compact {
                 ui.text(peak_label).text_sm().muted();
@@ -153,13 +157,13 @@ pub fn render_traffic_card(
 
                 let down_pts = to_pts(&down_series);
                 let up_pts = to_pts(&up_series);
-                draw_area_series(p, &down_pts, baseline, w, h, rgb(DOWNLOAD_RGB), 0.24, 2.0);
-                draw_area_series(p, &up_pts, baseline, w, h, rgb(UPLOAD_RGB), 0.20, 2.0);
+                draw_area_series(p, &down_pts, baseline, w, h, download, 0.24, 2.0);
+                draw_area_series(p, &up_pts, baseline, w, h, upload, 0.20, 2.0);
             });
     });
 }
 
-/// Clean Ping & Packet Loss card with friendly quality badge + latency curve + loss burst bars.
+/// 延迟趋势与丢包尖峰。
 pub fn render_quality_card(
     ui: &mut Ui<'_>,
     title: &str,
@@ -167,20 +171,15 @@ pub fn render_quality_card(
     compact: bool,
     s: &Strings,
 ) {
-    let latest_lat = history.iter().rev().find_map(|m| m.latency_ms);
-    let latest_loss = history.iter().rev().find_map(|m| m.loss_pct);
-    let (verdict, tone) = s.quality_verdict(latest_lat, latest_loss);
-    let lat_rgb = match tone {
-        QualityTone::Good => UPLOAD_RGB,
-        QualityTone::Fair => AMBER_RGB,
-        QualityTone::Poor => LOSS_RGB,
-        QualityTone::Idle => (148, 163, 184),
-    };
-    let badge_tone = match tone {
-        QualityTone::Good => Tone::Success,
-        QualityTone::Fair => Tone::Warning,
-        QualityTone::Poor => Tone::Danger,
-        QualityTone::Idle => Tone::Neutral,
+    let latest_lat = history.back().and_then(|m| m.latency_ms);
+    let latest_loss = history.back().and_then(|m| m.loss_pct);
+    let (_, tone) = s.quality_verdict(latest_lat, latest_loss);
+    let t = ui.theme();
+    let lat_color = match tone {
+        QualityTone::Good => t.success,
+        QualityTone::Fair => t.warning,
+        QualityTone::Poor => t.danger,
+        QualityTone::Idle => t.muted_foreground,
     };
 
     let peak_lat = history
@@ -202,25 +201,27 @@ pub fn render_quality_card(
     let height = if compact { 74.0 } else { 112.0 };
     let loss_val = latest_loss.unwrap_or(0.0);
     let loss_color = if loss_val >= 3.0 {
-        rgb(LOSS_RGB)
+        t.danger
     } else if loss_val >= 0.5 {
-        rgb(AMBER_RGB)
+        t.warning
     } else {
-        ui.theme().muted_foreground
+        t.muted_foreground
     };
 
     ui.card().w_fill().p(pad).gap(8).children(|ui| {
         ui.row().w_fill().items_center().gap(8).children(|ui| {
-            ui.text(title)
-                .text_sm()
-                .font_weight(cpui::FontWeight::BOLD);
+            ui.text(title).text_sm().font_weight(cpui::FontWeight::BOLD);
             ui.text(format_latency(latest_lat))
                 .text_sm()
                 .font_weight(cpui::FontWeight::BOLD)
-                .text_color(rgb(lat_rgb));
-            ui.badge(verdict).tone(badge_tone);
+                .text_color(lat_color);
             ui.spacer();
-            ui.text(format!("{} {}", s.chart_loss_label, format_loss(latest_loss)))
+            let loss_label = if title == s.stat_avg_latency {
+                s.tr("最高丢包", "Max loss")
+            } else {
+                s.chart_loss_label
+            };
+            ui.text(format!("{} {}", loss_label, format_loss(latest_loss)))
                 .text_sm()
                 .text_color(loss_color);
         });
@@ -277,7 +278,7 @@ pub fn render_quality_card(
                     pts = vec![(0.0, only.1), (w, only.1)];
                 }
                 if !pts.is_empty() {
-                    draw_area_series(p, &pts, baseline, w, h, rgb(lat_rgb), 0.22, 2.2);
+                    draw_area_series(p, &pts, baseline, w, h, lat_color, 0.22, 2.2);
                 }
             });
     });

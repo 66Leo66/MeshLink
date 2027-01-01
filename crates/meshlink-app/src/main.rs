@@ -122,17 +122,29 @@ fn main() -> Result<(), cpui::Error> {
     }
 
     let storage = ConfigStorage::open_default();
-    let config = storage.load().unwrap_or_default();
-    let controller = AppController::new(&config, storage).ok();
+    let (config, controller) = match storage.load().and_then(|cfg| {
+        let controller = AppController::new(&cfg, storage)?;
+        Ok((cfg, controller))
+    }) {
+        Ok(ready) => ready,
+        Err(error) => {
+            let message = format!(
+                "MeshLink 无法启动，现有配置未被覆盖。\nMeshLink could not start. Your configuration was not overwritten.\n\n{error}"
+            );
+            #[cfg(windows)]
+            show_crash_dialog("MeshLink", &message);
+            #[cfg(not(windows))]
+            eprintln!("{message}");
+            return Ok(());
+        }
+    };
     let mut state = AppState::new(config);
     state.push_log("MeshLink started");
     if let Some(err) = wintun_err {
         state.push_log(format!("Warning: wintun.dll init failed: {err:#}"));
     }
 
-    let app = MeshLinkApp::new(state, controller, instance);
-    let options = Options::new("MeshLink")
-        .size(1060, 700)
-        .min_size(840, 560);
+    let app = MeshLinkApp::new(state, Some(controller), instance);
+    let options = Options::new("MeshLink").size(1060, 700).min_size(840, 560);
     cpui::run(options, app)
 }

@@ -1,7 +1,10 @@
 use cpui::{Context, Offscreen, Theme, Window};
-use meshlink_app::state::{AppState, MetricPoint, NodesTab, Page, PendingIperf3Prompt};
-use meshlink_app::ui::should_minimize_to_tray;
 use meshlink_app::MeshLinkApp;
+use meshlink_app::state::{
+    AppState, MetricPoint, NodesTab, Page, PendingIperf3Prompt, ProfilePage, SettingsPage,
+    parse_test_address,
+};
+use meshlink_app::ui::should_minimize_to_tray;
 use meshlink_core::{
     AppConfig, ConnectionState, EngineKind, HostedConfig, IncomingIperf3Request, InviteLink,
     Language, MeshProfile, MeshSnapshot, NodeInfo, RouteHop, RoutePath, ServerInfo,
@@ -106,10 +109,22 @@ fn sample_state(lang: Language) -> AppState {
     };
     state.selected_node_id = Some("200".to_string());
     state.speedtest.samples = vec![
-        SpeedtestSample { elapsed_secs: 1.0, mbps: 140.0 },
-        SpeedtestSample { elapsed_secs: 2.0, mbps: 185.0 },
-        SpeedtestSample { elapsed_secs: 3.0, mbps: 192.0 },
-        SpeedtestSample { elapsed_secs: 4.0, mbps: 188.0 },
+        SpeedtestSample {
+            elapsed_secs: 1.0,
+            mbps: 140.0,
+        },
+        SpeedtestSample {
+            elapsed_secs: 2.0,
+            mbps: 185.0,
+        },
+        SpeedtestSample {
+            elapsed_secs: 3.0,
+            mbps: 192.0,
+        },
+        SpeedtestSample {
+            elapsed_secs: 4.0,
+            mbps: 188.0,
+        },
     ];
     state.speedtest.latest_result = state.config.speedtest_history.first().cloned();
     let sample_hist: VecDeque<MetricPoint> = (0..20)
@@ -117,13 +132,166 @@ fn sample_state(lang: Language) -> AppState {
             upload_bps: 80_000.0 + (i as f64) * 18_000.0,
             download_bps: 220_000.0 + ((i % 5) as f64) * 90_000.0,
             latency_ms: Some(20.0 + ((i % 4) as f64) * 6.0),
-            loss_pct: Some(if i == 11 { 4.5 } else if i == 15 { 1.0 } else { 0.0 }),
+            loss_pct: Some(if i == 11 {
+                4.5
+            } else if i == 15 {
+                1.0
+            } else {
+                0.0
+            }),
         })
         .collect();
     state.mesh_history = sample_hist.clone();
-    state.peer_history.insert("200".to_string(), sample_hist);
+    for history in [
+        &mut state.mesh_history,
+        state
+            .peer_history
+            .entry("200".into())
+            .or_insert(sample_hist),
+    ] {
+        let last = history.back_mut().unwrap();
+        last.latency_ms = Some(24.0);
+        last.loss_pct = Some(1.2);
+    }
     state.push_log("Connected to Friday Squad LAN");
     state
+}
+
+fn click(ctx: &mut Context, label: &str) {
+    use cpui::accesskit::{Action, ActionRequest, TreeId};
+    let tree = ctx.accessibility();
+    let (id, node) = tree
+        .nodes
+        .iter()
+        .find(|(_, n)| n.label() == Some(label) && n.supports_action(Action::Click))
+        .unwrap_or_else(|| panic!("missing action: {label}"));
+    let bounds = node.bounds().unwrap();
+    assert!(
+        bounds.width() >= 20. && bounds.height() >= 18.,
+        "{label} clipped: {bounds:?}"
+    );
+    assert!(ctx.accessibility_action(ActionRequest {
+        action: Action::Click,
+        target_tree: TreeId::ROOT,
+        target_node: *id,
+        data: None
+    }));
+}
+
+#[test]
+fn first_run_accepts_paste_and_does_not_offer_an_unusable_connection() {
+    let mut target = Offscreen::new(840., 560., 1.).unwrap();
+    let mut ctx = Context::new(Theme::dark());
+    let mut state = AppState::default();
+    state.config.preferences.language = Language::En;
+    let mut app = MeshLinkApp::new_headless(state);
+    ctx.frame(&mut target, &mut app);
+    assert!(
+        !ctx.accessibility()
+            .nodes
+            .iter()
+            .any(|(_, n)| n.label() == Some("Connect"))
+    );
+    ctx.input.push_shortcut(cpui::Shortcut::command('v'));
+    ctx.input.push_paste("https://example.com/invite");
+    ctx.frame(&mut target, &mut app);
+    assert_eq!(
+        app.state.profile_form.invite_input,
+        "https://example.com/invite"
+    );
+    assert!(app.state.import_task.is_none());
+    click(&mut ctx, "Connect");
+}
+
+#[test]
+fn no_self_inspection_and_no_stale_targets() {
+    let mut state = sample_state(Language::ZhCn);
+    assert_eq!(state.filtered_nodes().len(), 1);
+    state.selected_node_id = state.snapshot.local_peer_id.clone();
+    assert!(state.selected_node().is_none());
+    state.speedtest.target_peer_ip = "10.126.126.2".into();
+    state.reset_session();
+    assert!(state.speedtest.target_peer_ip.is_empty());
+    assert!(!state.ready());
+    assert_eq!(
+        parse_test_address("localhost:5201"),
+        Some(("localhost".into(), 5201))
+    );
+    for invalid in [
+        "",
+        ":5201",
+        "host:abc",
+        "host:0",
+        "host:70000",
+        "https://host:1234",
+    ] {
+        assert!(parse_test_address(invalid).is_none());
+    }
+}
+
+#[test]
+fn peer_detail_supports_accessible_activation_and_returns_to_its_origin() {
+    let mut target = Offscreen::new(840., 560., 1.).unwrap();
+    let mut ctx = Context::new(Theme::dark());
+    let mut app = MeshLinkApp::new_headless(sample_state(Language::En));
+    app.state.selected_node_id = None;
+    ctx.frame(&mut target, &mut app);
+    click(&mut ctx, "Alice");
+    ctx.frame(&mut target, &mut app);
+    assert_eq!(app.state.page, Page::Nodes);
+    assert_eq!(app.state.selected_node_id.as_deref(), Some("200"));
+    ctx.frame(&mut target, &mut app);
+    ctx.input.push_key(cpui::Key::Escape);
+    ctx.frame(&mut target, &mut app);
+    assert_eq!(app.state.page, Page::Home);
+    assert!(app.state.selected_node_id.is_none());
+}
+
+#[test]
+fn live_profile_name_does_not_follow_saved_configuration() {
+    let mut state = sample_state(Language::En);
+    let profile = state.config.active_profile().unwrap().clone();
+    state.session = Some(meshlink_app::state::Session {
+        profile: profile.clone(),
+        rpc_port: state.config.preferences.rpc_port,
+        broadcast: state.config.preferences.lan_broadcast_forward,
+    });
+    state.config.active_profile_mut().unwrap().remote.name = "Renamed".into();
+    assert_eq!(state.active_profile_name(), profile.remote.name);
+    assert!(state.needs_reconnect());
+    state.reset_session();
+    assert_eq!(state.active_profile_name(), "Renamed");
+}
+
+#[test]
+fn compact_layout_keeps_actions_reachable_in_both_languages() {
+    for lang in [Language::ZhCn, Language::En] {
+        let mut target = Offscreen::new(840., 560., 1.).unwrap();
+        let mut ctx = Context::new(Theme::dark());
+        let mut app = MeshLinkApp::new_headless(sample_state(lang));
+        let s = app.state.strings();
+        app.state.page = Page::SpeedTest;
+        app.state.speedtest.protocol = SpeedtestProtocol::Udp;
+        app.state.speedtest.advanced = true;
+        ctx.frame(&mut target, &mut app);
+        click(&mut ctx, s.tr("请求测速", "Request test"));
+        ctx.frame(&mut target, &mut app);
+        app.state.navigate(Page::Profiles);
+        app.state.profile_page = ProfilePage::Create;
+        app.state.profile_form.manual_network = "friends".into();
+        ctx.frame(&mut target, &mut app);
+        click(&mut ctx, s.tr("保存网络", "Save network"));
+        ctx.frame(&mut target, &mut app);
+        app.state.navigate(Page::Settings);
+        for page in [
+            SettingsPage::General,
+            SettingsPage::Network,
+            SettingsPage::Logs,
+        ] {
+            app.state.settings_page = page;
+            ctx.frame(&mut target, &mut app);
+        }
+    }
 }
 
 #[test]
@@ -162,7 +330,7 @@ fn all_pages_and_incoming_dialog_render_in_en_and_zh_cn() {
                 parallel_streams: 2,
                 udp_bitrate_bps: Some(50_000_000),
             },
-            seconds_left: 25,
+            deadline: Instant::now() + Duration::from_secs(25),
         });
         ctx.frame(&mut target, &mut app);
         assert!(!target.snapshot().pixels.is_empty());

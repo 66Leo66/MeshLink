@@ -20,9 +20,14 @@ fn main() {
         res.set_icon(icon_path.to_str().expect("icon path utf8"));
         res.set_manifest_file(manifest_path.to_str().expect("manifest path utf8"));
         res.set("ProductName", "MeshLink");
-        res.set("FileDescription", "MeshLink - Simple Mesh Networking for Gaming");
+        res.set(
+            "FileDescription",
+            "MeshLink - Simple Mesh Networking for Gaming",
+        );
         res.set("CompanyName", "MeshLink");
         res.set("LegalCopyright", "LGPL-3.0-or-later");
-        res.compile().expect("failed to compile Windows resources");
+        // 仅正式客户端需要 UAC；离屏测试不创建虚拟网卡。
+        res.compile_for("meshlink")
+            .expect("failed to compile Windows resources");
     }
 }
