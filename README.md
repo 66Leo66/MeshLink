@@ -1,0 +1,116 @@
+# MeshLink
+
+A lightweight, single-file **Windows** mesh networking client for gaming with friends, built in Rust with [CPUI](https://cpui.io) (`0.5.0`).
+
+Share one `meshlink://v1/...` invite link or hosted config URL — friends download `MeshLink-windows-x86_64.exe`, paste it, and click **Connect**. No installer, no driver hunting, no manual config editing.
+
+## Features
+
+- **Dual mesh engines (one active at a time)**
+  - **EasyTier `v2.7.2`** (embedded in-process)
+  - **VNT `v2.0.13`** (embedded in-process)
+  - Targeted LGPL-3.0 patches in [`patches/`](patches/) add **strict client-side per-peer relay blacklisting** and full multi-hop path reporting without disconnecting direct access to blacklisted peers.
+- **Hosted configuration & invite links**
+  - Pull TOML or JSON config from any HTTPS URL (GitHub Gist, raw file, web server) with `ETag` (`304 Not Modified`) and SHA-256 change detection plus background polling.
+  - Compact `meshlink://v1/...` invite links (hosted URL or inline profile).
+  - Local overrides (nickname, blocked relay peers, static IP, engine override) are never clobbered when remote config updates arrive.
+- **Nodes, route tracing & relay blacklisting**
+  - Dedicated **Peers** and **Servers** tabs with latency, jitter, packet loss, NAT type, traffic totals, and MeshLink version.
+  - View forward path (`You → Relay → Peer`) and peer-reported reverse path (`Peer → ... → You`).
+  - One-click **Disallow as relay** toggle to keep bad peers out of your relay graph while staying directly reachable to them.
+- **Built-in `iperf3` quality testing**
+  - Pure-Rust, wire-compatible **`riperf3 v0.8.0`** embedded in-process (native Winsock, no `cygwin1.dll`).
+  - End-to-end tests require explicit **Accept / Decline** approval from the remote friend via **MeshLink RPC v1** before launching an ephemeral one-shot server.
+  - Also supports manual standalone `iperf3 -s` targets (`host:port`).
+- **Windows gaming polish**
+  - Single executable with embedded official **`wintun.dll` (amd64, v0.14.1)**, application icon, and `requireAdministrator` manifest.
+  - System tray, minimize-to-tray, and single-instance window focus.
+  - Built-in WinIPBroadcast-style UDP LAN game broadcast forwarder (Minecraft, Terraria, Source engine, Steam LAN, SSDP, etc.).
+- **MeshLink RPC v1**
+  - HMAC-SHA256 authenticated framed JSON over TCP (default port `27420`), keyed by the active network secret: `Hello`, `TelemetryRequest`/`TelemetrySnapshot`, `Ping`/`Pong`, and `Iperf3Request`/`Iperf3Decision`/`Iperf3Complete`.
+
+## Quick Start (Friends)
+
+1. Download **`MeshLink-windows-x86_64.exe`** from the latest GitHub Release or Actions artifact.
+2. Run it (accept the Windows Administrator prompt required for virtual network adapters).
+3. Paste the `meshlink://v1/...` invite link or hosted config URL from your host.
+4. Click **Connect**.
+
+## Hosted Configuration Example (TOML)
+
+Host a TOML (or JSON) file over HTTPS and update `revision` whenever you tune servers or engine parameters:
+
+```toml
+schema_version = 1
+profile_id = "weekend-gaming"
+name = "Weekend Gaming Mesh"
+description = "Low-latency gaming mesh for friends"
+revision = 1
+engine = "easytier"          # "easytier" or "vnt"
+poll_interval_secs = 300     # minimum effective interval is 30s
+rpc_port = 27420
+
+[easytier]
+network_name = "my-gaming-group"
+network_secret = "change-this-shared-secret"
+peers = ["tcp://relay.example.com:11010"]
+dhcp = true
+ipv4_cidr = "10.126.126.0/24"
+listeners = ["tcp://0.0.0.0:11010", "udp://0.0.0.0:11010"]
+enable_kcp_proxy = false
+enable_quic_proxy = false
+disable_p2p = false
+latency_first = true
+enable_encryption = true
+mtu = 1380
+
+[vnt]
+network_code = "my-gaming-group"
+server_addrs = ["vnt2.rustvnt.com:29872"]
+password = "change-this-shared-secret"
+cert_mode = "insecure"       # "insecure" or "strict"
+compress = false
+fec = false
+mtu = 1380
+```
+
+Because both `[easytier]` and `[vnt]` can live in the same hosted config, you can switch the group between engines by changing `engine` and bumping `revision`. Friends' local overrides (nickname, blocked relay peers, static IP) stay intact across syncs.
+
+## Architecture
+
+- [`docs/SPEC.md`](docs/SPEC.md) — full technical specification.
+- [`crates/meshlink-core/`](crates/meshlink-core/) — config schema, invite links, hosted fetcher, atomic storage, relay blacklist policy, MeshLink RPC v1, `riperf3` runner, and EasyTier/VNT adapters.
+- [`crates/meshlink-app/`](crates/meshlink-app/) — CPUI `0.5.0` desktop UI, async controller, Windows platform layer (`wintun.dll` loader, LAN broadcast forwarder), and `winresource` build script.
+- [`patches/`](patches/) — minimal upstream patches for EasyTier `v2.7.2` and VNT `v2.0.13`.
+- [`scripts/`](scripts/) — reproducible dependency fetch, patch, and `wintun.dll` SHA-256 verification scripts.
+
+## Local Development & Real-Instance Testing
+
+Prerequisites: Rust stable toolchain and `protoc` (`protobuf-compiler`, required by `easytier-proto`).
+
+```powershell
+# Windows (PowerShell)
+./scripts/setup-deps.ps1
+cargo build --release -p meshlink-app --bin meshlink
+```
+
+```bash
+# Linux (for core engine/RPC/riperf3 tests and headless CPUI Offscreen UI smoke tests)
+./scripts/setup-deps.sh --skip-wintun
+cargo test --workspace
+```
+
+The test suite uses real local instances (no mocked engines, HTTP servers, RPC, or `riperf3`):
+- `config_hosted_tests`: real local TCP HTTP server (TOML/JSON, ETag `304`, SHA-256, override preservation, invite links, atomic storage).
+- `rpc_iperf3_tests`: real TCP HMAC-SHA256 RPC + embedded `riperf3` TCP/UDP transfers.
+- `easytier_real_mesh`: 4 real local EasyTier `v2.7.2` instances verifying multi-hop path reporting and live relay-blacklist rerouting.
+- `vnt_real_mesh`: real VNT `v2.0.13` config builder and `RouteTable` relay-blacklist verification.
+- `ui_smoke`: headless `cpui::Offscreen` render pass covering all 5 pages, node inspector, and incoming `iperf3` dialog.
+
+## Releases & CI
+
+[`.github/workflows/release.yml`](.github/workflows/release.yml) builds the Windows `x86_64` single-file release executable on `windows-latest`, uploads `MeshLink-windows-x86_64.exe` and `SHA256SUMS.txt` as workflow artifacts, and publishes a GitHub Release on `v*` tags.
+
+## License
+
+Licensed under **LGPL-3.0-or-later** ([`LICENSE`](LICENSE)). Upstream modifications to EasyTier and VNT are maintained as clean patch files under [`patches/`](patches/).
