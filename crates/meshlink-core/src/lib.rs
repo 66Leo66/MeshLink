@@ -1,4 +1,5 @@
 pub mod config;
+pub mod engine;
 pub mod model;
 pub mod relay_policy;
 pub mod rpc;
@@ -9,6 +10,7 @@ pub use config::{
     HostedConfigFetcher, HostedFetchOutcome, HostedSyncStatus, InviteLink, LocalOverrides,
     MeshProfile, ProfileSource, ThemeMode, VntCertMode, VntProfileConfig,
 };
+pub use engine::{EngineManager, EngineStartSpec, MeshEngine};
 pub use model::{
     ConnectionState, EngineKind, MeshSnapshot, NodeInfo, RouteHop, RoutePath, ServerInfo,
     SpeedtestDirection, SpeedtestProtocol, SpeedtestSample, SpeedtestSummary, TrafficStats,

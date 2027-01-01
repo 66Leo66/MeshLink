@@ -4,6 +4,7 @@ members = [
     "crates/meshlink-core",
     "crates/meshlink-app",
 ]
+exclude = [".deps"]
 
 [workspace.package]
 version = "0.1.0"

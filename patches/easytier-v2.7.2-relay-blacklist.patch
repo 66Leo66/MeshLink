@@ -1,8 +1,32 @@
+diff --git a/easytier-core/src/peers/mod.rs b/easytier-core/src/peers/mod.rs
+index 324a437..a458ab5 100644
+--- a/easytier-core/src/peers/mod.rs
++++ b/easytier-core/src/peers/mod.rs
+@@ -13,6 +13,7 @@ pub(crate) mod peer_rpc;
+ pub mod public_ipv6;
+ pub(crate) mod relay_peer_map;
+ pub(crate) mod route;
++pub use route::NextHopPolicy;
+ pub(crate) mod traffic_metrics;
+ mod util;
+ pub(crate) mod whitelist;
 diff --git a/easytier-core/src/peers/peer_manager.rs b/easytier-core/src/peers/peer_manager.rs
-index 112b312..7269a44 100644
+index 112b312..ec959ca 100644
 --- a/easytier-core/src/peers/peer_manager.rs
 +++ b/easytier-core/src/peers/peer_manager.rs
-@@ -1289,6 +1289,21 @@ impl PeerManagerCore {
+@@ -1285,10 +1285,33 @@ impl PeerManagerCore {
+         }
+     }
+ 
++    pub fn my_ipv4(&self) -> Option<std::net::Ipv4Addr> {
++        self.context.ipv4().map(|inet| inet.address())
++    }
++
++    pub fn my_nat_type(&self) -> String {
++        format!("{:?}", self.context.stun_info().udp_nat_type())
++    }
++
+     pub async fn list_route_snapshots(&self) -> Vec<CoreRoute> {
          self.get_route().list_routes().await
      }
  

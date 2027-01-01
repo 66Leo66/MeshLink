@@ -30,3 +30,27 @@ toml.workspace = true
 tracing.workspace = true
 url.workspace = true
 uuid.workspace = true
+
+easytier = { path = "../../.deps/EasyTier/easytier", default-features = false, features = [
+    "aes-gcm",
+    "dns-resolver",
+    "tun",
+    "smoltcp",
+    "websocket",
+    "quic",
+    "kcp",
+    "dhcp-ipv4",
+    "icmp-proxy",
+    "tcp-hole-punch",
+    "wrapped-transport",
+] }
+easytier-core = { path = "../../.deps/EasyTier/easytier-core", default-features = false }
+vnt-core = { path = "../../.deps/vnt/vnt-core", default-features = false, features = [
+    "quic",
+    "wss",
+    "fec",
+] }
+
+[dev-dependencies]
+rustp2p-core = { git = "https://github.com/rustp2p/rustp2p" }
+vnt-core = { path = "../../.deps/vnt/vnt-core", default-features = false, features = ["internal-bench"] }
