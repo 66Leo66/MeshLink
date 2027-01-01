@@ -1,0 +1,48 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/meshlink-core",
+    "crates/meshlink-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+repository = "https://github.com/66Leo66/MeshLink"
+
+[workspace.dependencies]
+anyhow = "1.0"
+async-trait = "0.1"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+futures = "0.3"
+hex = "0.4"
+hmac = "0.12"
+log = "0.4"
+parking_lot = "0.12"
+rand = "0.8"
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+riperf3 = "0.9"
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+subtle = "2.6"
+thiserror = "2.0"
+tokio = { version = "1", features = ["full"] }
+toml = "0.9"
+tracing = "0.1"
+url = "2.5"
+uuid = { version = "1", features = ["v4"] }
+
+# CPUI renders on the CPU; optimize dependencies in dev builds so UI stays responsive.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
