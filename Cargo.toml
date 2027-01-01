@@ -7,7 +7,7 @@ members = [
 exclude = [".deps"]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 license = "LGPL-3.0-or-later"
 repository = "https://github.com/66Leo66/MeshLink"

@@ -37,6 +37,12 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
+      - name: Verify UI, loopback networking and bounded peer checks
+        shell: pwsh
+        env:
+          CARGO_PROFILE_TEST_DEBUG: "0"
+        run: cargo test --locked --workspace --config 'profile.dev.package."*".opt-level=0'
+
       - name: Build MeshLink release binary
         shell: pwsh
         run: cargo build --locked --release -p meshlink-app --bin meshlink

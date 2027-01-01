@@ -42,6 +42,17 @@ pub enum RpcPayload {
     TelemetrySnapshot {
         telemetry: PeerTelemetry,
     },
+    QuickCheckCapabilities,
+    QuickCheckCapability {
+        access: super::quick::QuickCheckAccess,
+    },
+    QuickCheckRequest,
+    QuickCheckReply {
+        decision: super::quick::QuickCheckDecision,
+    },
+    QuickCheckUpload {
+        upload: Option<super::quick::QuickThroughput>,
+    },
     Ping {
         seq: u64,
         sent_at_us: u64,
@@ -115,7 +126,13 @@ pub fn verify_envelope(env: &RpcEnvelope, key: &[u8; 32]) -> anyhow::Result<()> 
     if (now_ms - env.timestamp_ms).abs() > MAX_CLOCK_SKEW_MS {
         bail!("RPC timestamp outside allowed clock skew window");
     }
-    let expected = compute_mac(env.version, &env.msg_id, env.timestamp_ms, &env.payload, key)?;
+    let expected = compute_mac(
+        env.version,
+        &env.msg_id,
+        env.timestamp_ms,
+        &env.payload,
+        key,
+    )?;
     let expected_bytes = hex::decode(expected).context("internal MAC hex decode error")?;
     let actual_bytes = hex::decode(&env.mac).context("invalid RPC MAC hex encoding")?;
     if expected_bytes.len() != actual_bytes.len()

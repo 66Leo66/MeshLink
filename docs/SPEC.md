@@ -58,8 +58,9 @@ ipv4_cidr = "10.126.126.0/24" # optional hint
 listeners = ["tcp://0.0.0.0:11010", "udp://0.0.0.0:11010"]
 enable_kcp_proxy = false
 enable_quic_proxy = false
+enable_udp_fec = false
 disable_p2p = false
-latency_first = true
+latency_first = false
 enable_encryption = true
 mtu = 1380
 
@@ -189,7 +190,13 @@ Unknown future variants are surfaced cleanly as protocol version mismatches rath
 
 ---
 
-## 7. Embedded `riperf3` Integration
+## 7. Quick checks and embedded `riperf3`
+
+The short check is a separate optional RPC v1 extension. After a verified telemetry response, clients may request `quick_check_capabilities`; legacy clients need not understand it. Only advertise RPC actions for a fresh address and peer ID in the current session. The receiver checks the connected socket's source IP against its online mesh membership and applies its own policy on every `quick_check_request`. The default policy requires a non-empty network secret. An accepted check uses the same TCP connection, not the full iperf3 server. No client-defined target, rate, duration or stream count is accepted.
+
+Eight echo requests measure round trips. Each direction independently steps through 4, 20 and 125 Mbps, advancing only at 65% or more of the previous target. Each step sends nine fixed blocks, counting the last eight for the rate. The total application payload for the data phases is at most 1,305,000 bytes each way. Only one inbound check may run at a time; a 20-second cooldown starts at acceptance, and the check has an 8-second deadline. Results are short-lived and do not enter full-test history.
+
+Full tests retain the explicit approval flow:
 
 1. Client user selects a MeshLink peer and parameters (TCP/UDP, Upload/Download/Bidir, duration 1–60s, parallel streams 1–8) and clicks **Start Test**.
 2. Client sends `iperf3_request` over MeshLink RPC v1 to the target peer.

@@ -37,9 +37,11 @@ pub struct EasyTierProfileConfig {
     pub enable_kcp_proxy: bool,
     #[serde(default)]
     pub enable_quic_proxy: bool,
+    #[serde(default, rename = "enable_udp_fec", alias = "enable_fec")]
+    pub enable_fec: bool,
     #[serde(default)]
     pub disable_p2p: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub latency_first: bool,
     #[serde(default = "default_true")]
     pub enable_encryption: bool,
@@ -58,8 +60,9 @@ impl Default for EasyTierProfileConfig {
             listeners: default_easytier_listeners(),
             enable_kcp_proxy: false,
             enable_quic_proxy: false,
+            enable_fec: false,
             disable_p2p: false,
-            latency_first: true,
+            latency_first: false,
             enable_encryption: true,
             mtu: DEFAULT_MTU,
         }
@@ -228,8 +231,30 @@ impl HostedConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TcpProxy {
+    Off,
+    Kcp,
+    Quic,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct TransportOverrides {
+    #[serde(default)]
+    pub latency_first: Option<bool>,
+    #[serde(default)]
+    pub easytier_fec: Option<bool>,
+    #[serde(default)]
+    pub tcp_proxy: Option<TcpProxy>,
+    #[serde(default)]
+    pub vnt_fec: Option<bool>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct LocalOverrides {
+    #[serde(default)]
+    pub transport: TransportOverrides,
     #[serde(default)]
     pub nickname: Option<String>,
     #[serde(default)]
@@ -314,6 +339,25 @@ impl MeshProfile {
         self.overrides.engine_override.unwrap_or(self.remote.engine)
     }
 
+    /// 在启动引擎时合并本机偏好，不改写托管快照或好友收到的邀请。
+    pub fn effective_easytier(&self) -> Option<EasyTierProfileConfig> {
+        let mut cfg = self.remote.easytier.clone()?;
+        let local = &self.overrides.transport;
+        cfg.latency_first = local.latency_first.unwrap_or(cfg.latency_first);
+        cfg.enable_fec = local.easytier_fec.unwrap_or(cfg.enable_fec);
+        if let Some(proxy) = local.tcp_proxy {
+            cfg.enable_kcp_proxy = proxy == TcpProxy::Kcp;
+            cfg.enable_quic_proxy = proxy == TcpProxy::Quic;
+        }
+        Some(cfg)
+    }
+
+    pub fn effective_vnt(&self) -> Option<VntProfileConfig> {
+        let mut cfg = self.remote.vnt.clone()?;
+        cfg.fec = self.overrides.transport.vnt_fec.unwrap_or(cfg.fec);
+        Some(cfg)
+    }
+
     pub fn hosted_url(&self) -> Option<&str> {
         match &self.source {
             ProfileSource::Hosted { url, .. } => Some(url.as_str()),
@@ -375,6 +419,21 @@ pub enum Language {
     ZhCn,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum QuickCheckPolicy {
+    #[default]
+    PrivateNetworks,
+    AllNetworks,
+    Off,
+}
+
+impl QuickCheckPolicy {
+    pub fn allows(self, shared_secret: bool) -> bool {
+        matches!(self, Self::AllNetworks) || (self == Self::PrivateNetworks && shared_secret)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppPreferences {
     #[serde(default = "default_nickname")]
@@ -393,6 +452,8 @@ pub struct AppPreferences {
     pub rpc_port: u16,
     #[serde(default = "default_true")]
     pub auto_apply_hosted_updates: bool,
+    #[serde(default)]
+    pub quick_checks: QuickCheckPolicy,
 }
 
 impl Default for AppPreferences {
@@ -406,6 +467,7 @@ impl Default for AppPreferences {
             lan_broadcast_forward: true,
             rpc_port: DEFAULT_RPC_PORT,
             auto_apply_hosted_updates: true,
+            quick_checks: QuickCheckPolicy::default(),
         }
     }
 }

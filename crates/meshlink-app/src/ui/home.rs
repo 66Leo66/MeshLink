@@ -131,6 +131,13 @@ fn session(ui: &mut Ui<'_>, state: &mut AppState, cmds: &mut Vec<UiCommand>) {
                     ui.text(state.connection_label());
                 });
                 if !stopping
+                    && !state.snapshot.servers.is_empty()
+                    && ui.button(s.tab_servers).ghost().clicked()
+                {
+                    state.navigate(Page::Nodes);
+                    state.nodes_tab = NodesTab::Servers;
+                }
+                if !stopping
                     && ui
                         .button(s.tr("取消连接", "Cancel connection"))
                         .outline()
@@ -221,6 +228,29 @@ fn session(ui: &mut Ui<'_>, state: &mut AppState, cmds: &mut Vec<UiCommand>) {
             .children(|ui| {
                 if state.last_metrics_at.is_none() && state.snapshot.nodes.is_empty() {
                     ui.text(s.tr("正在查找好友…", "Looking for peers…")).muted();
+                } else if state.snapshot.engine == meshlink_core::EngineKind::EasyTier
+                    && !state.snapshot.servers.is_empty()
+                    && !state.snapshot.servers.iter().any(|server| server.connected)
+                {
+                    ui.text(s.tr(
+                        "尚未连上配置中的服务器",
+                        "No configured server is connected",
+                    ))
+                    .font_semibold()
+                    .text_size(16);
+                    ui.text(s.tr(
+                        "请检查服务器地址和协议是否与好友一致。",
+                        "Check that the server address and protocol match your friend’s.",
+                    ))
+                    .muted();
+                    if ui
+                        .button(s.tr("查看服务器", "View servers"))
+                        .outline()
+                        .clicked()
+                    {
+                        state.navigate(Page::Nodes);
+                        state.nodes_tab = NodesTab::Servers;
+                    }
                 } else {
                     ui.text(s.tr("暂时没有其他好友在线", "No other peers online yet"))
                         .font_semibold()

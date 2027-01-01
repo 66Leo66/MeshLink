@@ -3477,7 +3477,7 @@ dependencies = [
 
 [[package]]
 name = "meshlink-app"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3487,6 +3487,7 @@ dependencies = [
  "cpui-notify",
  "futures",
  "hex",
+ "if-addrs",
  "log",
  "meshlink-core",
  "parking_lot 0.12.5",
@@ -3503,7 +3504,7 @@ dependencies = [
 
 [[package]]
 name = "meshlink-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "async-trait",

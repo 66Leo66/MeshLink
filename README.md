@@ -18,7 +18,11 @@ Share one `meshlink://v1/...` invite link or hosted config URL — friends downl
   - Dedicated **Peers** and **Servers** tabs with latency, jitter, packet loss, NAT type, traffic totals, and MeshLink version.
   - View forward path (`You → Relay → Peer`) and peer-reported reverse path (`Peer → ... → You`).
   - One-click **Disallow as relay** toggle to keep bad peers out of your relay graph while staying directly reachable to them.
-- **Built-in `iperf3` quality testing**
+- **Quick peer checks**
+  - Open an online MeshLink peer and click **Quick check**. Eight short round trips and two adaptive TCP transfers run over the authenticated RPC connection, without opening another port or prompting the receiver. This is a MeshLink-specific check, not a full iperf3 run.
+  - The receiver enables checks on shared-secret networks by default. Change **Settings → Advanced Network → Allow quick checks** to disable them or explicitly allow open networks. Maximum test payload: 2.61 MB total (excluding framing, tunnel overhead and retransmissions). One check per receiver every 20 seconds, with an 8-second deadline.
+  - Each direction starts small and stops early on slow paths. The highest target rate is 125 Mbps. Measurements estimate capacity, not guaranteed line speed. Old clients retain supported actions; native EasyTier/VNT peers do not get RPC controls.
+- **Full `iperf3` quality testing**
   - Pure-Rust, wire-compatible **`riperf3 v0.8.0`** embedded in-process (native Winsock, no `cygwin1.dll`).
   - End-to-end tests require explicit **Accept / Decline** approval from the remote friend via **MeshLink RPC v1** before launching an ephemeral one-shot server.
   - Also supports manual standalone `iperf3 -s` targets (`host:port`).
@@ -61,8 +65,9 @@ ipv4_cidr = "10.126.126.0/24"
 listeners = ["tcp://0.0.0.0:11010", "udp://0.0.0.0:11010"]
 enable_kcp_proxy = false
 enable_quic_proxy = false
+enable_udp_fec = false
 disable_p2p = false
-latency_first = true
+latency_first = false
 enable_encryption = true
 mtu = 1380
 
@@ -77,6 +82,14 @@ mtu = 1380
 ```
 
 Because both `[easytier]` and `[vnt]` can live in the same hosted config, you can switch the group between engines by changing `engine` and bumping `revision`. Friends' local overrides (nickname, blocked relay peers, static IP) stay intact across syncs.
+
+## Connection tuning
+
+**Networks → Manage → Connection tuning** overrides this PC only. Reconnect to apply changes. Choose **Inherit** to follow the invite or hosted configuration again. Sending an invite never sends these local overrides.
+
+- New EasyTier profiles prefer fewer hops and use latency as a tie-breaker. `latency_first` may choose a longer path for lower total latency, not lower jitter or loss. Try it if the direct route is consistently slower than a stable relay. Existing explicit choices are preserved.
+- EasyTier `enable_udp_fec` requests error correction on compatible direct UDP links. VNT `fec` adds outbound redundancy. Both cost bandwidth and can increase delay; they are off by default.
+- EasyTier KCP and QUIC proxies are alternatives for TCP on lossy paths, not accelerators for a game's native UDP. Both are off by default.
 
 ## Architecture
 

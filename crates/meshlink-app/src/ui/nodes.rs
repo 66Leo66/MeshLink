@@ -1,9 +1,11 @@
+mod quality;
+
 use crate::controller::UiCommand;
 use crate::i18n::Strings;
 use crate::state::{AppState, NodesTab, Page, format_bytes, format_latency, format_loss};
 use crate::ui::{charts, profiles};
 use cpui::{Align, Color, CursorIcon, IconName, Key, Response, Shortcut, Theme, Ui};
-use meshlink_core::{NodeInfo, RoutePath};
+use meshlink_core::{NodeInfo, QuickCheckAccess, RoutePath};
 
 pub fn render(ui: &mut Ui<'_>, state: &mut AppState, cmds: &mut Vec<UiCommand>) {
     let s = state.strings();
@@ -15,9 +17,11 @@ pub fn render(ui: &mut Ui<'_>, state: &mut AppState, cmds: &mut Vec<UiCommand>) 
         return;
     }
     state.selected_node_id = None;
+    let can_inspect =
+        state.ready() || (state.connection.is_connected() && state.last_metrics_at.is_some());
     ui.row().w_fill().items_center().children(|ui| {
         ui.title(s.nav_nodes);
-        if state.ready() {
+        if can_inspect {
             ui.spacer();
             ui.segmented(&mut state.nodes_tab).children(|seg| {
                 seg.item(NodesTab::Peers, s.tab_peers);
@@ -25,7 +29,7 @@ pub fn render(ui: &mut Ui<'_>, state: &mut AppState, cmds: &mut Vec<UiCommand>) 
             });
         }
     });
-    if !state.ready() {
+    if !state.ready() && !(can_inspect && state.nodes_tab == NodesTab::Servers) {
         ui.column()
             .fill()
             .items_center()
@@ -55,7 +59,7 @@ pub fn render(ui: &mut Ui<'_>, state: &mut AppState, cmds: &mut Vec<UiCommand>) 
 }
 
 fn peers(ui: &mut Ui<'_>, state: &mut AppState, s: &Strings) {
-    if !state.snapshot.nodes.iter().any(|n| !n.is_self) {
+    if state.online_peer_count() == 0 {
         ui.column()
             .fill()
             .items_center()
@@ -226,11 +230,19 @@ pub(super) fn peer_row(ui: &mut Ui<'_>, node: &NodeInfo, s: &Strings) -> (bool, 
             .rounded(7)
             .hover(|style| style.bg(t.muted))
             .children_with_response(|ui| {
-                ui.text(node.display_name())
+                let address_name = node
+                    .virtual_ip
+                    .is_some_and(|ip| node.display_name().parse::<std::net::Ipv4Addr>() == Ok(ip));
+                let name = if address_name {
+                    s.tr("未命名设备", "Unnamed device")
+                } else {
+                    node.display_name()
+                };
+                ui.text(name)
                     .font_medium()
                     .w_fill()
                     .truncate()
-                    .tooltip(node.display_name());
+                    .tooltip(name);
                 let copied = ui.row().w(164).gap(2).items_center().children(|ui| {
                     if let Some(ip) = node.virtual_ip {
                         ui.text(ip).mono().text_size(13);
@@ -242,18 +254,14 @@ pub(super) fn peer_row(ui: &mut Ui<'_>, node: &NodeInfo, s: &Strings) -> (bool, 
                         false
                     }
                 });
-                if node.is_online {
-                    let route = s.route_short_label(&node.route);
-                    ui.text(&route)
-                        .text_size(13)
-                        .muted()
-                        .w_fill()
-                        .truncate()
-                        .tooltip(&route);
-                    metrics(ui, node.latency_ms, node.packet_loss_pct, s);
-                } else {
-                    ui.text(s.tr("离线", "Offline")).muted().w_fill();
-                }
+                let route = s.route_short_label(&node.route);
+                ui.text(&route)
+                    .text_size(13)
+                    .muted()
+                    .w_fill()
+                    .truncate()
+                    .tooltip(&route);
+                metrics(ui, node.latency_ms, node.packet_loss_pct, s);
                 let action = ui
                     .button(node.display_name())
                     .icon(IconName::ChevronRight)
@@ -284,6 +292,32 @@ fn detail(
     cmds: &mut Vec<UiCommand>,
 ) {
     let t = ui.theme();
+    let rpc_peer = state.rpc_peer(node);
+    let displayed_name = node.display_name();
+    let name_equals_ip = node
+        .virtual_ip
+        .is_some_and(|ip| displayed_name.parse::<std::net::Ipv4Addr>() == Ok(ip));
+    let quick_allowed =
+        rpc_peer && matches!(state.quick_access(node), Some(QuickCheckAccess::Allowed));
+    let quick_here = state.quick_in_flight.as_deref() == Some(&node.id);
+    let wait = state.quick_wait(node).filter(|_| !quick_here);
+    let quick_busy = state.quick_in_flight.is_some()
+        || state.speedtest.running
+        || wait.is_some()
+        || state.incoming_prompt.is_some();
+    let label = if let Some(delay) = wait {
+        ui.request_repaint_after(std::time::Duration::from_secs(1));
+        let seconds = delay.as_secs_f64().ceil() as u64;
+        if s.is_zh {
+            format!("{seconds} 秒后可测")
+        } else {
+            format!("Retry in {seconds} s")
+        }
+    } else {
+        s.tr("快速测试", "Quick check").to_owned()
+    };
+    let pinging = state.ping_in_flight.as_deref() == Some(&node.id);
+    let ping_busy = state.ping_in_flight.is_some();
     ui.row().w_fill().gap(10).items_center().children(|ui| {
         if ui
             .button(s.tr("返回", "Back"))
@@ -299,12 +333,14 @@ fn detail(
             }
         }
         ui.column().w_fill().gap(2).children(|ui| {
-            ui.text(node.display_name())
-                .text_size(19)
-                .font_semibold()
-                .w_fill()
-                .truncate()
-                .tooltip(node.display_name());
+            if !name_equals_ip {
+                ui.text(node.display_name())
+                    .text_size(19)
+                    .font_semibold()
+                    .w_fill()
+                    .truncate()
+                    .tooltip(node.display_name());
+            }
             if let Some(ip) = node.virtual_ip {
                 ui.row().gap(4).items_center().children(|ui| {
                     ui.text(ip).mono().text_size(13);
@@ -313,32 +349,38 @@ fn detail(
             }
         });
         if node.is_online {
-            let pinging = state.ping_in_flight.as_deref() == Some(&node.id);
             if let Some(ip) = node.virtual_ip {
-                if ui
-                    .button(s.btn_ping_probe)
-                    .outline()
-                    .icon(IconName::Wifi)
-                    .loading(pinging)
-                    .disabled(state.ping_in_flight.is_some())
-                    .clicked()
+                if quick_allowed {
+                    if ui
+                        .button(&label)
+                        .outline()
+                        .tooltip(s.tr(
+                            "无需对方确认，双向测试数据最多 2.61 MB。",
+                            "No approval needed. Up to 2.61 MB of test data in total.",
+                        ))
+                        .icon(IconName::Zap)
+                        .loading(quick_here)
+                        .disabled(quick_busy)
+                        .clicked()
+                    {
+                        cmds.push(UiCommand::QuickCheckPeer {
+                            peer_id: node.id.clone(),
+                            peer_ip: ip,
+                        });
+                    }
+                } else if rpc_peer
+                    && ui
+                        .button(s.btn_ping_probe)
+                        .outline()
+                        .icon(IconName::Wifi)
+                        .loading(pinging)
+                        .disabled(ping_busy)
+                        .clicked()
                 {
                     cmds.push(UiCommand::PingPeer {
                         peer_ip: ip,
                         peer_id: node.id.clone(),
                     });
-                }
-                if ui
-                    .button(s.btn_run_speedtest)
-                    .outline()
-                    .icon(IconName::Zap)
-                    .disabled(state.speedtest.running)
-                    .clicked()
-                {
-                    state.speedtest.use_manual = false;
-                    state.speedtest.target_peer_ip = ip.to_string();
-                    state.speedtest.error = None;
-                    state.navigate(Page::SpeedTest);
                 }
             }
         } else {
@@ -349,7 +391,15 @@ fn detail(
         if node.is_online {
             ui.row().w_fill().gap(20).items_center().children(|ui| {
                 stat(ui, s.col_latency, format_latency(node.latency_ms));
-                stat(ui, s.stat_jitter, format_latency(node.jitter_ms));
+                if rpc_peer || node.jitter_ms.is_some() {
+                    stat(
+                        ui,
+                        s.stat_jitter,
+                        node.jitter_ms
+                            .map(|ms| format!("{ms:.1} ms"))
+                            .unwrap_or_else(|| "—".into()),
+                    );
+                }
                 stat(ui, s.col_loss, format_loss(node.packet_loss_pct));
             });
             ui.column().w_fill().gap(10).children(|ui| {
@@ -361,15 +411,20 @@ fn detail(
                     Some(&node.route),
                     s,
                 );
-                route(
-                    ui,
-                    s.tr("回程", "Reverse"),
-                    node.display_name(),
-                    s.detail_you_node,
-                    node.reverse_route.as_ref(),
-                    s,
-                );
+                if rpc_peer {
+                    route(
+                        ui,
+                        s.tr("回程", "Reverse"),
+                        node.display_name(),
+                        s.detail_you_node,
+                        node.reverse_route.as_ref(),
+                        s,
+                    );
+                }
             });
+            if rpc_peer {
+                quality::result(ui, state, node, s);
+            }
             ui.row()
                 .w_fill()
                 .items_center()
@@ -427,7 +482,7 @@ fn detail(
                             list.item(state.snapshot.engine.display_name())
                                 .text(&node.engine_version);
                         }
-                        if let Some(version) = &node.meshlink_version {
+                        if rpc_peer && let Some(version) = &node.meshlink_version {
                             list.item("MeshLink").text(version);
                         }
                         list.item(s.col_tx_rx).text(format!(

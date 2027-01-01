@@ -1,3 +1,6 @@
+mod transport;
+
+use self::transport::transport;
 use crate::controller::UiCommand;
 use crate::i18n::Strings;
 use crate::state::{AppState, Page, ProfilePage};
@@ -11,6 +14,7 @@ pub fn render(ui: &mut Ui<'_>, state: &mut AppState, cmds: &mut Vec<UiCommand>) 
         ProfilePage::Import => invite(ui, state, cmds, false),
         ProfilePage::Create => create(ui, state, cmds),
         ProfilePage::Details(id) => details(ui, state, cmds, &id),
+        ProfilePage::Transport(id) => transport(ui, state, cmds, &id),
     }
 }
 
@@ -456,6 +460,14 @@ fn details(ui: &mut Ui<'_>, state: &mut AppState, cmds: &mut Vec<UiCommand>, id:
         if selected {
             sync(ui, state, cmds);
         }
+    }
+    if ui
+        .button(s.tr("连接优化", "Connection tuning"))
+        .outline()
+        .icon(IconName::Settings)
+        .clicked()
+    {
+        state.profile_page = ProfilePage::Transport(id.into());
     }
     if live && state.needs_reconnect() && !locked {
         reconnect(ui, state, cmds);

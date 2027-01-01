@@ -9,6 +9,7 @@ use parking_lot::RwLock;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use vnt_core::api::VntApi;
 use vnt_core::context::config::{Config, DeviceMode, VirtualIp};
 use vnt_core::core::NetworkManager;
@@ -25,6 +26,13 @@ pub struct VntEngine {
     disallowed: Arc<RwLock<BTreeSet<String>>>,
     hostname: String,
     configured_servers: Vec<String>,
+    directory: RwLock<NativeDirectory>,
+}
+
+#[derive(Default)]
+struct NativeDirectory {
+    names: HashMap<Ipv4Addr, (String, String)>,
+    refreshed: Option<Instant>,
 }
 
 impl Default for VntEngine {
@@ -44,6 +52,53 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
+/// Normalizes a native VNT device name for display.
+///
+/// Blank names and names that merely echo the node's virtual IP are treated as
+/// absent so callers never synthesize an IP-shaped "name" that duplicates the
+/// separate virtual IP column. The UI is responsible for rendering unnamed
+/// nodes as pure IPs.
+fn sanitize_native_device_name(raw: &str, ip: Option<Ipv4Addr>) -> String {
+    let name = raw.trim();
+    if name.is_empty() {
+        return String::new();
+    }
+    if ip.is_some_and(|ip| name.parse::<Ipv4Addr>().ok() == Some(ip)) {
+        return String::new();
+    }
+    name.to_string()
+}
+
+/// Merges one native VNT identity source into the per-IP name/version map.
+/// `prefer` gives the server client list priority over gossip identities while
+/// preserving any non-empty gossip name/version when the newer source lacks it.
+fn merge_native_identity(
+    identities: &mut HashMap<Ipv4Addr, (String, String)>,
+    ip: Ipv4Addr,
+    raw_name: &str,
+    raw_version: &str,
+    prefer: bool,
+) {
+    let name = sanitize_native_device_name(raw_name, Some(ip));
+    let version = raw_version.trim();
+    let entry = identities.entry(ip).or_default();
+    if prefer {
+        if !name.is_empty() {
+            entry.0 = name;
+        }
+        if !version.is_empty() {
+            entry.1 = version.to_string();
+        }
+    } else {
+        if entry.0.is_empty() && !name.is_empty() {
+            entry.0 = name;
+        }
+        if entry.1.is_empty() && !version.is_empty() {
+            entry.1 = version.to_string();
+        }
+    }
+}
+
 impl VntEngine {
     pub fn new() -> Self {
         Self {
@@ -54,6 +109,7 @@ impl VntEngine {
             disallowed: Arc::new(RwLock::new(BTreeSet::new())),
             hostname: String::new(),
             configured_servers: Vec::new(),
+            directory: RwLock::new(NativeDirectory::default()),
         }
     }
 
@@ -130,11 +186,9 @@ impl MeshEngine for VntEngine {
             .await
             .context("failed to create VNT network instance")?;
         if !spec.no_tun {
-            let start_res = tokio::time::timeout(
-                std::time::Duration::from_secs(30),
-                manager.start_device(),
-            )
-            .await;
+            let start_res =
+                tokio::time::timeout(std::time::Duration::from_secs(30), manager.start_device())
+                    .await;
             match start_res {
                 Ok(Ok(())) => {}
                 Ok(Err(err)) => {
@@ -158,6 +212,7 @@ impl MeshEngine for VntEngine {
 
     async fn stop(&mut self) -> anyhow::Result<()> {
         self.api = None;
+        *self.directory.write() = NativeDirectory::default();
         if let Some(manager) = self.manager.take() {
             manager.stop().await;
         }
@@ -181,21 +236,66 @@ impl MeshEngine for VntEngine {
 
         let mut names: HashMap<Ipv4Addr, (String, String)> = HashMap::new();
         for node in gossip {
-            names.insert(node.ip, (node.name, node.version));
+            merge_native_identity(&mut names, node.ip, &node.name, &node.version, false);
         }
-        for c in &clients {
-            let ip = Ipv4Addr::from(c.ip);
-            names
-                .entry(ip)
-                .or_insert_with(|| (ip.to_string(), EngineKind::Vnt.version().to_string()));
+        // 中转连接不一定有 gossip 记录。只在有在线成员时补查，避免阻塞每次快照和断开。
+        let online: HashSet<_> = clients
+            .iter()
+            .filter(|c| c.online)
+            .map(|c| Ipv4Addr::from(c.ip))
+            .filter(|ip| Some(*ip) != my_ip)
+            .collect();
+        let refresh = {
+            let mut directory = self.directory.write();
+            directory.names.retain(|ip, _| online.contains(ip));
+            let interval = if online.iter().all(|ip| directory.names.contains_key(ip)) {
+                30
+            } else {
+                6
+            };
+            !online.is_empty()
+                && !self.configured_servers.is_empty()
+                && directory
+                    .refreshed
+                    .is_none_or(|last| last.elapsed() >= Duration::from_secs(interval))
+        };
+        if refresh {
+            let response =
+                tokio::time::timeout(Duration::from_millis(750), api.server_rpc().client_list())
+                    .await;
+            let mut directory = self.directory.write();
+            directory.refreshed = Some(Instant::now());
+            if let Ok(Ok(server_clients)) = response {
+                for client in server_clients.list.into_iter().filter(|c| c.online) {
+                    let ip = Ipv4Addr::from(client.ip);
+                    if online.contains(&ip) {
+                        merge_native_identity(
+                            &mut directory.names,
+                            ip,
+                            &client.name,
+                            &client.version,
+                            true,
+                        );
+                    }
+                }
+            }
         }
+        for (ip, (name, version)) in &self.directory.read().names {
+            merge_native_identity(&mut names, *ip, name, version, true);
+        }
+
+        let self_hostname = api
+            .get_config()
+            .map(|config| sanitize_native_device_name(&config.device_name, my_ip))
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| sanitize_native_device_name(&self.hostname, my_ip));
 
         let mut nodes = Vec::with_capacity(clients.len() + 1);
         nodes.push(NodeInfo {
             id: my_ip
                 .map(|ip| ip.to_string())
                 .unwrap_or_else(|| "local".to_string()),
-            hostname: self.hostname.clone(),
+            hostname: self_hostname,
             nickname: None,
             virtual_ip: my_ip,
             is_self: true,
@@ -217,10 +317,8 @@ impl MeshEngine for VntEngine {
             if my_ip == Some(vip) {
                 continue;
             }
-            let (name, version) = names
-                .get(&vip)
-                .cloned()
-                .unwrap_or_else(|| (vip.to_string(), EngineKind::Vnt.version().to_string()));
+            let (name, version) = names.get(&vip).cloned().unwrap_or_default();
+            let engine_version = version;
 
             let route = if api.is_direct(&vip) {
                 RoutePath::Direct
@@ -229,6 +327,7 @@ impl MeshEngine for VntEngine {
                     let owner_label = names
                         .get(&owner_ip)
                         .map(|(n, _)| n.clone())
+                        .filter(|n| !n.is_empty())
                         .unwrap_or_else(|| owner_ip.to_string());
                     RoutePath::Relayed {
                         hops: vec![RouteHop {
@@ -293,7 +392,7 @@ impl MeshEngine for VntEngine {
                 jitter_ms: None,
                 packet_loss_pct: loss_pct,
                 traffic,
-                engine_version: version,
+                engine_version,
                 meshlink_version: None,
                 disallowed_as_relay,
             });
@@ -343,5 +442,59 @@ impl MeshEngine for VntEngine {
 
     fn local_virtual_ip(&self) -> Option<Ipv4Addr> {
         self.api.as_ref()?.network().map(|n| n.ip)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_device_name_is_trimmed_and_preserved() {
+        let ip = Ipv4Addr::new(10, 26, 0, 5);
+        assert_eq!(
+            sanitize_native_device_name("  Alice-PC  ", Some(ip)),
+            "Alice-PC"
+        );
+    }
+
+    #[test]
+    fn missing_native_name_never_falls_back_to_virtual_ip() {
+        let ip = Ipv4Addr::new(10, 26, 0, 5);
+        assert_eq!(sanitize_native_device_name("", Some(ip)), "");
+        assert_eq!(sanitize_native_device_name("   ", Some(ip)), "");
+        assert_eq!(sanitize_native_device_name("10.26.0.5", Some(ip)), "");
+    }
+
+    #[test]
+    fn server_client_name_overrides_gossip_without_losing_fallback() {
+        let ip = Ipv4Addr::new(10, 26, 0, 5);
+        let mut identities = HashMap::new();
+        merge_native_identity(&mut identities, ip, "gossip-name", "2.0.13", false);
+        assert_eq!(
+            identities.get(&ip),
+            Some(&("gossip-name".to_string(), "2.0.13".to_string()))
+        );
+
+        merge_native_identity(&mut identities, ip, "", "", true);
+        assert_eq!(identities[&ip].0, "gossip-name");
+
+        merge_native_identity(&mut identities, ip, "server-name", "2.0.14", true);
+        assert_eq!(
+            identities.get(&ip),
+            Some(&("server-name".to_string(), "2.0.14".to_string()))
+        );
+
+        merge_native_identity(&mut identities, ip, "10.26.0.5", "2.0.14", true);
+        assert_eq!(identities[&ip].0, "server-name");
+    }
+
+    #[test]
+    fn unnamed_peer_keeps_empty_hostname_for_ui_ip_fallback() {
+        let ip = Ipv4Addr::new(10, 26, 0, 5);
+        let mut identities = HashMap::new();
+        merge_native_identity(&mut identities, ip, "", "", false);
+        assert_eq!(identities.get(&ip), Some(&(String::new(), String::new())));
+        assert_ne!(identities[&ip].0, ip.to_string());
     }
 }

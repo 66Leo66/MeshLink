@@ -33,6 +33,24 @@ pub fn render(ui: &mut Ui<'_>, state: &mut AppState, cmds: &mut Vec<UiCommand>) 
     }
     let locked = state.speedtest.running;
 
+    let peers: Vec<(String, String, Ipv4Addr)> = state
+        .snapshot
+        .nodes
+        .iter()
+        .filter_map(|n| {
+            if !state.rpc_peer(n) {
+                return None;
+            }
+            let ip = n.virtual_ip?;
+            Some((ip.to_string(), n.display_name().to_string(), ip))
+        })
+        .collect();
+    let has_rpc_peers = !peers.is_empty();
+    let peer_mode_running = locked && !state.speedtest.use_manual;
+    if !locked && !has_rpc_peers {
+        state.speedtest.use_manual = true;
+    }
+
     ui.row().w_fill().items_center().gap(12).children(|ui| {
         ui.title(s.nav_speedtest);
         ui.spacer();
@@ -45,35 +63,27 @@ pub fn render(ui: &mut Ui<'_>, state: &mut AppState, cmds: &mut Vec<UiCommand>) 
         {
             state.speedtest.history_open = true;
         }
-        ui.row().disabled(locked).children(|ui| {
-            let _ = ui
-                .segmented(&mut state.speedtest.use_manual)
-                .children(|seg| {
-                    seg.item(false, s.tr("好友请求", "Peer request"));
-                    seg.item(true, s.tr("手动地址", "Manual address"));
-                });
-        });
+        if has_rpc_peers || peer_mode_running {
+            ui.row().disabled(locked).children(|ui| {
+                let _ = ui
+                    .segmented(&mut state.speedtest.use_manual)
+                    .children(|seg| {
+                        seg.item(false, s.tr("完整测速", "Full test"));
+                        seg.item(true, s.tr("手动地址", "Manual address"));
+                    });
+            });
+        }
     });
 
     let use_manual = state.speedtest.use_manual;
     let ready = state.ready();
-
-    let peers: Vec<(String, String, Ipv4Addr)> = state
-        .snapshot
-        .nodes
-        .iter()
-        .filter(|n| !n.is_self && n.is_online)
-        .filter_map(|n| {
-            let ip = n.virtual_ip?;
-            Some((ip.to_string(), n.display_name().to_string(), ip))
-        })
-        .collect();
     let peer_options: Vec<(String, String)> = peers
         .iter()
         .map(|(ip, label, _)| (ip.clone(), format!("{label} ({ip})")))
         .collect();
 
     if !use_manual
+        && !locked
         && state.speedtest.target_peer_ip.is_empty()
         && let Some((first_ip, _, _)) = peers.first()
     {
@@ -232,6 +242,7 @@ pub fn render(ui: &mut Ui<'_>, state: &mut AppState, cmds: &mut Vec<UiCommand>) 
         };
 
         let can_run = !locked
+            && state.quick_in_flight.is_none()
             && if use_manual {
                 manual_addr.is_some()
             } else {
@@ -246,7 +257,7 @@ pub fn render(ui: &mut Ui<'_>, state: &mut AppState, cmds: &mut Vec<UiCommand>) 
             let label = if use_manual {
                 s.btn_start_speedtest
             } else {
-                s.tr("请求测速", "Request test")
+                s.tr("请求完整测速", "Request full test")
             };
             if ui
                 .button(label)

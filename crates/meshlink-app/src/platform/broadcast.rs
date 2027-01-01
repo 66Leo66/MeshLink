@@ -7,8 +7,8 @@
 //! broadcasts onto the active virtual mesh subnet broadcast address.
 
 use std::net::Ipv4Addr;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Common LAN game discovery UDP ports mirrored across the mesh subnet.
 pub const GAME_DISCOVERY_PORTS: &[u16] = &[
@@ -34,13 +34,38 @@ impl LanBroadcastForwarder {
         #[cfg(windows)]
         let join = {
             let flag = stop_flag.clone();
-            let octets = virtual_ip.octets();
-            let subnet_bcast = Ipv4Addr::new(octets[0], octets[1], octets[2], 255);
-            Some(std::thread::Builder::new()
-                .name("meshlink-bcast".to_string())
-                .spawn(move || {
-                    run_forwarder_loop(virtual_ip, subnet_bcast, flag);
-                })?)
+            let interfaces = if_addrs::get_if_addrs()?;
+            let subnet_bcast = interfaces
+                .iter()
+                .find_map(|iface| match &iface.addr {
+                    if_addrs::IfAddr::V4(addr) if addr.ip == virtual_ip => {
+                        broadcast_for(virtual_ip, addr.prefixlen)
+                    }
+                    _ => None,
+                })
+                .ok_or_else(|| {
+                    anyhow::anyhow!("Virtual adapter has no usable broadcast address")
+                })?;
+            let local: Vec<Ipv4Addr> = interfaces
+                .iter()
+                .filter(|iface| iface.is_oper_up() && !iface.is_p2p())
+                .filter_map(|iface| match iface.ip() {
+                    std::net::IpAddr::V4(ip)
+                        if !ip.is_loopback() && !ip.is_unspecified() && ip != virtual_ip =>
+                    {
+                        Some(ip)
+                    }
+                    _ => None,
+                })
+                .collect();
+            anyhow::ensure!(!local.is_empty(), "No active LAN interface");
+            Some(
+                std::thread::Builder::new()
+                    .name("meshlink-bcast".to_string())
+                    .spawn(move || {
+                        run_forwarder_loop(virtual_ip, subnet_bcast, local, flag);
+                    })?,
+            )
         };
         #[cfg(not(windows))]
         let _ = virtual_ip;
@@ -67,22 +92,48 @@ impl Drop for LanBroadcastForwarder {
     }
 }
 
+#[cfg(any(windows, test))]
+fn broadcast_for(ip: Ipv4Addr, prefix: u8) -> Option<Ipv4Addr> {
+    if !(1..=30).contains(&prefix) {
+        return None;
+    }
+    let broadcast = Ipv4Addr::from(u32::from(ip) | (u32::MAX >> prefix));
+    (broadcast != ip && !broadcast.is_broadcast()).then_some(broadcast)
+}
+
+#[cfg(test)]
+#[test]
+fn broadcast_respects_the_mesh_prefix() {
+    let ip = Ipv4Addr::new(10, 20, 1, 42);
+    assert_eq!(broadcast_for(ip, 25), Some(Ipv4Addr::new(10, 20, 1, 127)));
+    assert_eq!(broadcast_for(ip, 16), Some(Ipv4Addr::new(10, 20, 255, 255)));
+    assert_eq!(broadcast_for(ip, 32), None);
+    assert_eq!(broadcast_for(ip, 0), None);
+}
+
 #[cfg(windows)]
-fn run_forwarder_loop(virtual_ip: Ipv4Addr, subnet_bcast: Ipv4Addr, stop: Arc<AtomicBool>) {
+fn run_forwarder_loop(
+    virtual_ip: Ipv4Addr,
+    subnet_bcast: Ipv4Addr,
+    local: Vec<Ipv4Addr>,
+    stop: Arc<AtomicBool>,
+) {
     use std::net::{SocketAddrV4, UdpSocket};
     use std::time::Duration;
 
-    // Bind one non-blocking relay sender on the virtual interface IP.
     let Ok(sender) = UdpSocket::bind(SocketAddrV4::new(virtual_ip, 0)) else {
         log::warn!("LAN broadcast forwarder could not bind sender on {virtual_ip}");
         return;
     };
-    let _ = sender.set_broadcast(true);
+    if sender.set_broadcast(true).is_err() || sender.set_nonblocking(true).is_err() {
+        return;
+    }
 
     let mut listeners: Vec<(u16, UdpSocket)> = Vec::new();
     for &port in GAME_DISCOVERY_PORTS {
-        if let Ok(sock) = bind_reuse_udp(port) {
-            let _ = sock.set_nonblocking(true);
+        if let Ok(sock) = bind_reuse_udp(port)
+            && sock.set_nonblocking(true).is_ok()
+        {
             listeners.push((port, sock));
         }
     }
@@ -91,24 +142,29 @@ fn run_forwarder_loop(virtual_ip: Ipv4Addr, subnet_bcast: Ipv4Addr, stop: Arc<At
         return;
     }
 
+    // 每轮最多检查 32 个数据包，每秒最多转发 32 个。
     let mut buf = [0u8; 4096];
+    let mut sent = 0;
+    let mut window = std::time::Instant::now();
     while !stop.load(Ordering::Relaxed) {
-        let mut forwarded_any = false;
+        if window.elapsed() >= Duration::from_secs(1) {
+            sent = 0;
+            window = std::time::Instant::now();
+        }
         for (port, sock) in &listeners {
-            while let Ok((len, src)) = sock.recv_from(&mut buf) {
-                // Skip packets that already originated from our own virtual IP to avoid loops.
-                if let std::net::SocketAddr::V4(v4) = src
-                    && *v4.ip() == virtual_ip
-                {
+            // 限定每轮处理量，断开时不能被持续到达的数据包拖住。
+            for _ in 0..4 {
+                let Ok((len, std::net::SocketAddr::V4(src))) = sock.recv_from(&mut buf) else {
+                    break;
+                };
+                if len == 0 || sent >= 32 || !local.contains(src.ip()) {
                     continue;
                 }
                 let _ = sender.send_to(&buf[..len], SocketAddrV4::new(subnet_bcast, *port));
-                forwarded_any = true;
+                sent += 1;
             }
         }
-        if !forwarded_any {
-            std::thread::sleep(Duration::from_millis(25));
-        }
+        std::thread::sleep(Duration::from_millis(25));
     }
 }
 

@@ -2,7 +2,7 @@ use crate::controller::UiCommand;
 use crate::i18n::Strings;
 use crate::state::{AppState, SettingsPage};
 use cpui::{CursorIcon, IconName, Scrollbar, Ui};
-use meshlink_core::{Language, ThemeMode};
+use meshlink_core::{Language, QuickCheckPolicy, ThemeMode};
 
 pub fn render(ui: &mut Ui<'_>, state: &mut AppState, cmds: &mut Vec<UiCommand>) {
     let s = state.strings();
@@ -269,6 +269,8 @@ fn render_network(
             rpc_changed.then_some(reconnect_note),
         );
         ui.separator();
+        quick_checks_row(ui, state, cmds, s);
+        ui.separator();
         if switch_row(
             ui,
             s.switch_auto_apply,
@@ -302,6 +304,45 @@ fn rpc_port_row(
             save(cmds);
         }
     });
+}
+
+fn quick_checks_row(
+    ui: &mut Ui<'_>,
+    state: &mut AppState,
+    cmds: &mut Vec<UiCommand>,
+    s: &'static Strings,
+) {
+    let label = s.tr("允许好友快速测试", "Allow quick checks");
+    setting_row(
+        ui,
+        label,
+        Some(s.tr(
+            "无需逐次确认，单次测试数据最多 2.61 MB。",
+            "No prompts. At most 2.61 MB of test data per check.",
+        )),
+        |ui| {
+            let mut policy = state.config.preferences.quick_checks;
+            let changed = ui
+                .segmented(&mut policy)
+                .small()
+                .aria_label(label)
+                .children(|seg| {
+                    seg.item(
+                        QuickCheckPolicy::PrivateNetworks,
+                        s.tr("有共享密钥的网络", "Shared-secret networks"),
+                    );
+                    seg.item(
+                        QuickCheckPolicy::AllNetworks,
+                        s.tr("所有网络", "All networks"),
+                    );
+                    seg.item(QuickCheckPolicy::Off, s.tr("关闭", "Off"));
+                });
+            state.config.preferences.quick_checks = policy;
+            if changed {
+                save(cmds);
+            }
+        },
+    );
 }
 
 fn render_logs(ui: &mut Ui<'_>, state: &mut AppState, s: &'static Strings) {

@@ -198,6 +198,26 @@ pub struct MeshSnapshot {
     pub servers: Vec<ServerInfo>,
 }
 
+impl MeshSnapshot {
+    /// RPC 只发给可唯一归属到一个在线成员的虚拟地址。
+    pub fn rpc_owner(&self, ip: Ipv4Addr) -> Option<&NodeInfo> {
+        if Some(ip) == self.local_virtual_ip
+            || ip.is_unspecified()
+            || ip.is_loopback()
+            || ip.is_multicast()
+            || ip.is_broadcast()
+        {
+            return None;
+        }
+        let mut owners = self
+            .nodes
+            .iter()
+            .filter(|n| n.is_online && n.virtual_ip == Some(ip));
+        let owner = owners.next()?;
+        (!owner.is_self && owners.next().is_none()).then_some(owner)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SpeedtestProtocol {

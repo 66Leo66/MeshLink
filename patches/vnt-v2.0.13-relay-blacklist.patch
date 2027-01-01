@@ -86,3 +86,28 @@ index acf8c95..d9157e2 100644
                  continue;
              }
              let Some(route) = routes
+diff --git a/vnt-core/src/tun/general.rs b/vnt-core/src/tun/general.rs
+index c00eecd..7968125 100644
+--- a/vnt-core/src/tun/general.rs
++++ b/vnt-core/src/tun/general.rs
+@@ -674,4 +674,7 @@ fn apply_interface_dns(alias: &str, servers: &[Ipv4Addr]) -> anyhow::Result<()>
+ fn apply_interface_dns_windows(alias: &str, servers: &[Ipv4Addr]) -> anyhow::Result<()> {
++    use std::os::windows::process::CommandExt;
+     use std::process::Command;
+-
++
++    const CREATE_NO_WINDOW: u32 = 0x08000000;
++
+     // 清空接口 DNS（无服务器时也走这里，恢复系统解析）。
+@@ -679,2 +682,3 @@ fn apply_interface_dns_windows(alias: &str, servers: &[Ipv4Addr]) -> anyhow::Res
+         let output = Command::new("netsh")
++            .creation_flags(CREATE_NO_WINDOW)
+             .args(args)
+@@ -722,3 +726,6 @@ fn apply_interface_dns_windows(alias: &str, servers: &[Ipv4Addr]) -> anyhow::Res
+     // 刷新 DNS 缓存（失败仅记录，不影响接口建立）。
+-    let _ = Command::new("ipconfig").arg("/flushdns").output();
++    let _ = Command::new("ipconfig")
++        .creation_flags(CREATE_NO_WINDOW)
++        .arg("/flushdns")
++        .output();
+     Ok(())

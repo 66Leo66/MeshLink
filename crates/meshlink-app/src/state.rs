@@ -1,8 +1,8 @@
 use crate::i18n::{self, ResolvedLang, Strings};
 use meshlink_core::{
     AppConfig, ConnectionState, EngineKind, HostedSyncStatus, IncomingIperf3Request, MeshProfile,
-    MeshSnapshot, NodeInfo, SpeedtestDirection, SpeedtestProtocol, SpeedtestSample,
-    SpeedtestSummary, ThemeMode,
+    MeshSnapshot, NodeInfo, QuickCheckAccess, QuickCheckReport, SpeedtestDirection,
+    SpeedtestProtocol, SpeedtestSample, SpeedtestSummary, ThemeMode,
 };
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::net::Ipv4Addr;
@@ -11,6 +11,30 @@ use tokio_util::sync::CancellationToken;
 
 pub const MAX_MESH_HISTORY: usize = 60;
 pub const MAX_PEER_HISTORY: usize = 45;
+pub(crate) const RPC_PEER_FRESHNESS: std::time::Duration = std::time::Duration::from_secs(18);
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum QuickCheckOutcome {
+    Measured(QuickCheckReport),
+    Busy,
+    Cooldown,
+    Unavailable,
+    Failed,
+}
+
+#[derive(Debug, Clone)]
+pub struct RpcPeer {
+    pub address: Ipv4Addr,
+    pub seen: Instant,
+    pub quick: Option<QuickCheckAccess>,
+}
+
+#[derive(Debug, Clone)]
+pub struct QuickCheckRecord {
+    pub address: Ipv4Addr,
+    pub finished: Instant,
+    pub outcome: QuickCheckOutcome,
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MetricPoint {
@@ -58,6 +82,7 @@ pub enum ProfilePage {
     Import,
     Create,
     Details(String),
+    Transport(String),
 }
 
 /// 连接建立时的快照，不能随托管配置更新或设置编辑而改变。
@@ -151,6 +176,10 @@ pub struct AppState {
     pub local_virtual_ip: Option<Ipv4Addr>,
     pub disallowed_relays: BTreeSet<String>,
     pub ping_in_flight: Option<String>,
+    pub rpc_peers: HashMap<String, RpcPeer>,
+    pub(crate) quick_records: HashMap<String, QuickCheckRecord>,
+    pub quick_in_flight: Option<String>,
+    pub(crate) last_quick_start: Option<Instant>,
     pub sync_in_flight: bool,
     pub mesh_history: VecDeque<MetricPoint>,
     pub peer_history: HashMap<String, VecDeque<MetricPoint>>,
@@ -202,6 +231,10 @@ impl AppState {
             local_virtual_ip: None,
             disallowed_relays,
             ping_in_flight: None,
+            rpc_peers: HashMap::new(),
+            quick_records: HashMap::new(),
+            quick_in_flight: None,
+            last_quick_start: None,
             sync_in_flight: false,
             mesh_history: VecDeque::with_capacity(MAX_MESH_HISTORY),
             peer_history: HashMap::new(),
@@ -252,8 +285,18 @@ impl AppState {
         let mut lat_count = 0usize;
         let mut max_loss: Option<f64> = None;
 
+        let online: std::collections::HashSet<&str> = snap
+            .nodes
+            .iter()
+            .filter(|n| !n.is_self && n.is_online)
+            .map(|n| n.id.as_str())
+            .collect();
+        self.prev_peer_bytes
+            .retain(|id, _| online.contains(id.as_str()));
+        self.peer_history
+            .retain(|id, _| online.contains(id.as_str()));
         for node in &mut snap.nodes {
-            if node.is_self {
+            if node.is_self || !node.is_online {
                 continue;
             }
             let (tx_bps, rx_bps) = if let (Some(dt), Some((prev_tx, prev_rx))) =
@@ -367,8 +410,12 @@ impl AppState {
             || session.broadcast != self.config.preferences.lan_broadcast_forward
             || session.profile.effective_engine() != saved.effective_engine()
             || old.name != new.name
-            || old.easytier != new.easytier
-            || old.vnt != new.vnt
+            || match saved.effective_engine() {
+                EngineKind::EasyTier => {
+                    session.profile.effective_easytier() != saved.effective_easytier()
+                }
+                EngineKind::Vnt => session.profile.effective_vnt() != saved.effective_vnt(),
+            }
     }
 
     pub fn ready(&self) -> bool {
@@ -384,6 +431,83 @@ impl AppState {
         }
     }
 
+    fn rpc_presence(&self, node: &NodeInfo) -> Option<&RpcPeer> {
+        self.rpc_peers.get(&node.id).filter(|rpc| {
+            !node.is_self
+                && node.is_online
+                && node.virtual_ip == Some(rpc.address)
+                && self
+                    .snapshot
+                    .rpc_owner(rpc.address)
+                    .is_some_and(|owner| owner.id == node.id)
+                && rpc.seen.elapsed() <= RPC_PEER_FRESHNESS
+        })
+    }
+
+    pub fn rpc_peer(&self, node: &NodeInfo) -> bool {
+        self.ready() && self.rpc_presence(node).is_some()
+    }
+
+    pub fn quick_access(&self, node: &NodeInfo) -> Option<QuickCheckAccess> {
+        self.rpc_presence(node)
+            .filter(|_| self.ready())
+            .and_then(|rpc| rpc.quick)
+    }
+
+    pub fn finish_quick_check(
+        &mut self,
+        peer_id: String,
+        address: Ipv4Addr,
+        outcome: QuickCheckOutcome,
+    ) {
+        if self.quick_in_flight.as_ref() != Some(&peer_id) {
+            return;
+        }
+        self.quick_in_flight = None;
+        if self
+            .snapshot
+            .nodes
+            .iter()
+            .any(|n| n.id == peer_id && n.virtual_ip == Some(address) && self.rpc_peer(n))
+        {
+            self.quick_records.insert(
+                peer_id,
+                QuickCheckRecord {
+                    address,
+                    finished: Instant::now(),
+                    outcome,
+                },
+            );
+        }
+    }
+
+    pub fn quick_result(&self, node: &NodeInfo) -> Option<&QuickCheckOutcome> {
+        self.quick_records
+            .get(&node.id)
+            .filter(|r| {
+                node.virtual_ip == Some(r.address)
+                    && self.rpc_peer(node)
+                    && r.finished.elapsed() < std::time::Duration::from_secs(300)
+            })
+            .map(|r| &r.outcome)
+    }
+
+    pub fn quick_wait(&self, node: &NodeInfo) -> Option<std::time::Duration> {
+        let cooldown = meshlink_core::rpc::QUICK_CHECK_COOLDOWN;
+        let local = self
+            .last_quick_start
+            .and_then(|at| cooldown.checked_sub(at.elapsed()));
+        let remote = self
+            .quick_records
+            .get(&node.id)
+            .filter(|r| {
+                node.virtual_ip == Some(r.address)
+                    && matches!(r.outcome, QuickCheckOutcome::Cooldown)
+            })
+            .and_then(|r| cooldown.checked_sub(r.finished.elapsed()));
+        local.max(remote).filter(|wait| !wait.is_zero())
+    }
+
     pub fn reset_session(&mut self) {
         self.session = None;
         self.local_virtual_ip = None;
@@ -391,6 +515,9 @@ impl AppState {
         self.selected_node_id = None;
         self.node_filter.clear();
         self.ping_in_flight = None;
+        self.rpc_peers.clear();
+        self.quick_records.clear();
+        self.quick_in_flight = None;
         self.relay_pending = None;
         self.incoming_prompt = None;
         self.speedtest.target_peer_ip.clear();
@@ -451,7 +578,7 @@ impl AppState {
         self.snapshot
             .nodes
             .iter()
-            .find(|n| !n.is_self && n.id == id)
+            .find(|n| !n.is_self && n.is_online && n.id == id)
     }
 
     pub fn filtered_nodes(&self) -> Vec<&NodeInfo> {
@@ -460,7 +587,7 @@ impl AppState {
             .nodes
             .iter()
             .filter(|n| {
-                if n.is_self {
+                if n.is_self || !n.is_online {
                     return false;
                 }
                 if q.is_empty() {

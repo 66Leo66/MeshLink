@@ -3,6 +3,9 @@ use crate::rpc::protocol::{
     IncomingIperf3Request, RpcPayload, derive_rpc_key, now_micros, read_frame, sign_envelope,
     verify_envelope, write_frame,
 };
+use crate::rpc::quick::{
+    self, QuickCheckAccess, QuickCheckDecision, QuickCheckError, QuickCheckReport,
+};
 use anyhow::{Context, bail};
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -72,7 +75,53 @@ impl RpcClient {
         }
     }
 
-    pub async fn ping_probe(&self, addr: SocketAddr, count: u32) -> anyhow::Result<PingProbeResult> {
+    pub async fn quick_check_access(&self, addr: SocketAddr) -> anyhow::Result<QuickCheckAccess> {
+        match self.call(addr, RpcPayload::QuickCheckCapabilities).await? {
+            RpcPayload::QuickCheckCapability { access } => Ok(access),
+            _ => bail!("unexpected quick check capability reply"),
+        }
+    }
+
+    pub async fn quick_check(
+        &self,
+        addr: SocketAddr,
+        bind_ip: std::net::Ipv4Addr,
+    ) -> Result<QuickCheckReport, QuickCheckError> {
+        tokio::time::timeout(self.timeout.min(quick::DEADLINE), async {
+            let socket = tokio::net::TcpSocket::new_v4().context("open quick check socket")?;
+            socket
+                .bind(SocketAddr::from((bind_ip, 0)))
+                .context("bind quick check source")?;
+            let mut stream = socket.connect(addr).await.context("connect quick check")?;
+            stream
+                .set_nodelay(true)
+                .context("set quick check socket options")?;
+            let request = sign_envelope(RpcPayload::QuickCheckRequest, &self.key)?;
+            write_frame(&mut stream, &request).await?;
+            let reply = read_frame(&mut stream).await?;
+            verify_envelope(&reply, &self.key)?;
+            match reply.payload {
+                RpcPayload::QuickCheckReply {
+                    decision: QuickCheckDecision::Accepted,
+                } => Ok(quick::measure(&mut stream, &self.key).await?),
+                RpcPayload::QuickCheckReply {
+                    decision: QuickCheckDecision::Busy,
+                } => Err(QuickCheckError::Busy),
+                RpcPayload::QuickCheckReply {
+                    decision: QuickCheckDecision::Cooldown,
+                } => Err(QuickCheckError::Cooldown),
+                _ => Err(QuickCheckError::Unavailable),
+            }
+        })
+        .await
+        .context("quick check timed out")?
+    }
+
+    pub async fn ping_probe(
+        &self,
+        addr: SocketAddr,
+        count: u32,
+    ) -> anyhow::Result<PingProbeResult> {
         let count = count.clamp(1, 20);
         let mut samples = Vec::new();
         for seq in 0..count {

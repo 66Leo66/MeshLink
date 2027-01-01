@@ -1,7 +1,5 @@
 use meshlink_core::engine::easytier::EasyTierEngine;
-use meshlink_core::{
-    EasyTierProfileConfig, EngineKind, EngineStartSpec, MeshEngine, RoutePath,
-};
+use meshlink_core::{EasyTierProfileConfig, EngineKind, EngineStartSpec, MeshEngine, RoutePath};
 use std::collections::BTreeSet;
 use std::net::{Ipv4Addr, TcpListener};
 use std::time::Duration;
@@ -36,6 +34,7 @@ fn make_spec(
             listeners,
             enable_kcp_proxy: false,
             enable_quic_proxy: false,
+            enable_fec: false,
             disable_p2p: true,
             latency_first: false,
             enable_encryption: true,
@@ -54,20 +53,64 @@ async fn wait_for_node(
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
         if let Ok(snap) = engine.snapshot().await
-            && let Some(node) = snap.nodes.into_iter().find(|n| n.virtual_ip == Some(target_ip))
+            && let Some(node) = snap
+                .nodes
+                .into_iter()
+                .find(|n| n.virtual_ip == Some(target_ip))
         {
             return node;
         }
         if tokio::time::Instant::now() >= deadline {
             let snap = engine.snapshot().await.unwrap();
-            let raw_peers = engine.raw_instance().unwrap().peer_manager().list_peer_snapshots().await;
-            let raw_routes = engine.raw_instance().unwrap().peer_manager().list_route_snapshots().await;
+            let raw_peers = engine
+                .raw_instance()
+                .unwrap()
+                .peer_manager()
+                .list_peer_snapshots()
+                .await;
+            let raw_routes = engine
+                .raw_instance()
+                .unwrap()
+                .peer_manager()
+                .list_route_snapshots()
+                .await;
             panic!(
                 "timed out waiting for EasyTier node {target_ip}\nraw_peers: {raw_peers:#?}\nraw_routes: {raw_routes:#?}\nsnap: {snap:#?}"
             );
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_port_joins_an_existing_mesh_with_a_custom_dhcp_subnet() {
+    let net = format!("meshlink-join-{}", uuid::Uuid::new_v4().simple());
+    let ip = Ipv4Addr::new(10, 182, 34, 1);
+    let port = free_loopback_port();
+    let mut host = EasyTierEngine::new();
+    let mut client = EasyTierEngine::new();
+    host.start(make_spec("existing-host", ip, &net, Some(port), vec![]))
+        .await
+        .unwrap();
+    let mut join = make_spec(
+        "new-player",
+        ip,
+        &net,
+        None,
+        vec![format!("127.0.0.1:{port}")],
+    );
+    join.static_ipv4 = None;
+    let config = join.easytier.as_mut().unwrap();
+    config.dhcp = true;
+    config.ipv4_cidr = Some("10.182.34.0/24".into());
+    client.start(join).await.unwrap();
+    let peer = wait_for_node(&client, ip, Duration::from_secs(25)).await;
+    assert_eq!(peer.hostname, "existing-host");
+    let snap = client.snapshot().await.unwrap();
+    assert_eq!(snap.servers.len(), 1);
+    assert!(snap.servers[0].connected);
+    client.stop().await.unwrap();
+    host.stop().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -114,7 +157,13 @@ async fn easytier_real_mesh_reroutes_when_transit_relay_disallowed() {
         format!("tcp://127.0.0.1:{port_d}"),
     ];
     node_a
-        .start(make_spec("node-a", ip_a, &net_name, None, relay_urls.clone()))
+        .start(make_spec(
+            "node-a",
+            ip_a,
+            &net_name,
+            None,
+            relay_urls.clone(),
+        ))
         .await
         .expect("node_a start");
     node_c
@@ -127,6 +176,13 @@ async fn easytier_real_mesh_reroutes_when_transit_relay_disallowed() {
     let node_d_view = wait_for_node(&node_a, ip_d, Duration::from_secs(20)).await;
     let node_c_view = wait_for_node(&node_a, ip_c, Duration::from_secs(20)).await;
 
+    let snapshot = node_a.snapshot().await.unwrap();
+    assert_eq!(snapshot.servers.len(), 2);
+    assert!(
+        snapshot.servers.iter().all(|server| server.connected),
+        "{:?}",
+        snapshot.servers
+    );
     let id_b = node_b_view.id.clone();
     let id_d = node_d_view.id.clone();
     assert_eq!(node_b_view.route, RoutePath::Direct);

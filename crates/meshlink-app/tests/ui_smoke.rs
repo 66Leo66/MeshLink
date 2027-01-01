@@ -153,6 +153,14 @@ fn sample_state(lang: Language) -> AppState {
         last.latency_ms = Some(24.0);
         last.loss_pct = Some(1.2);
     }
+    state.rpc_peers.insert(
+        "200".into(),
+        meshlink_app::state::RpcPeer {
+            address: Ipv4Addr::new(10, 126, 126, 2),
+            seen: Instant::now(),
+            quick: Some(meshlink_core::QuickCheckAccess::Allowed),
+        },
+    );
     state.push_log("Connected to Friday Squad LAN");
     state
 }
@@ -264,6 +272,97 @@ fn live_profile_name_does_not_follow_saved_configuration() {
 }
 
 #[test]
+fn peer_tools_require_a_recent_rpc_reply_for_the_current_identity() {
+    let mut target = Offscreen::new(840., 560., 1.).unwrap();
+    let mut ctx = Context::new(Theme::dark());
+    let mut app = MeshLinkApp::new_headless(sample_state(Language::En));
+    app.state.page = Page::Nodes;
+    let has = |ctx: &Context, label: &str| {
+        ctx.accessibility()
+            .nodes
+            .iter()
+            .any(|(_, n)| n.label() == Some(label))
+    };
+    ctx.frame(&mut target, &mut app);
+    assert!(has(&ctx, "Quick check"));
+    click(&mut ctx, "Quick check");
+    ctx.frame(&mut target, &mut app);
+    assert_eq!(app.state.page, Page::Nodes);
+    assert!(app.state.incoming_prompt.is_none());
+    app.state.rpc_peers.get_mut("200").unwrap().quick = None;
+    ctx.frame(&mut target, &mut app);
+    assert!(!has(&ctx, "Quick check"));
+    assert!(has(&ctx, "Test latency"));
+    // 同一 ID 换地址后，不能继承原地址的 RPC 能力或把它放进测速目标。
+    app.state.snapshot.nodes[1].virtual_ip = Some(Ipv4Addr::new(10, 126, 126, 3));
+    ctx.frame(&mut target, &mut app);
+    assert!(!has(&ctx, "Test latency") && !has(&ctx, "Quick check"));
+    app.state.navigate(Page::SpeedTest);
+    ctx.frame(&mut target, &mut app);
+    assert!(!has(&ctx, "Full test") && !has(&ctx, "Request full test"));
+    assert!(app.state.speedtest.target_peer_ip.is_empty());
+    let node = &mut app.state.snapshot.nodes[1];
+    node.virtual_ip = Some(Ipv4Addr::new(10, 126, 126, 2));
+    app.state.rpc_peers.get_mut("200").unwrap().seen = Instant::now() - Duration::from_secs(60);
+    assert!(!app.state.rpc_peer(&app.state.snapshot.nodes[1]));
+}
+
+#[test]
+fn overlapping_addresses_never_inherit_peer_permissions() {
+    let mut state = sample_state(Language::En);
+    let peer = state.snapshot.nodes[1].clone();
+    assert!(state.rpc_peer(&peer));
+    let mut other = peer.clone();
+    other.id = "different-peer".into();
+    state.snapshot.nodes.push(other);
+    assert!(!state.rpc_peer(&peer));
+    assert!(state.quick_access(&peer).is_none());
+    assert!(
+        state
+            .snapshot
+            .rpc_owner(state.local_virtual_ip.unwrap())
+            .is_none()
+    );
+}
+
+#[test]
+fn historical_members_disappear_immediately_and_leave_no_action_targets() {
+    let mut state = sample_state(Language::En);
+    state.snapshot.nodes[1].is_online = false;
+    assert_eq!(state.online_peer_count(), 0);
+    assert!(state.filtered_nodes().is_empty());
+    assert!(state.selected_node().is_none());
+    assert!(!state.rpc_peer(&state.snapshot.nodes[1]));
+    let mut snap = state.snapshot.clone();
+    state.record_snapshot(&mut snap, Instant::now());
+    assert!(state.peer_history.is_empty());
+    assert!(state.prev_peer_bytes.is_empty());
+}
+
+#[test]
+fn connection_tuning_is_local_and_visible_in_a_compact_window() {
+    for lang in [Language::En, Language::ZhCn] {
+        let mut state = sample_state(lang);
+        state.page = Page::Profiles;
+        state.profile_page =
+            ProfilePage::Transport(state.config.active_profile_id.clone().unwrap());
+        let mut target = Offscreen::new(840., 560., 1.).unwrap();
+        let mut ctx = Context::new(Theme::dark());
+        let mut app = MeshLinkApp::new_headless(state);
+        ctx.frame(&mut target, &mut app);
+        click(&mut ctx, "QUIC");
+        ctx.frame(&mut target, &mut app);
+        let saved = app.state.config.active_profile().unwrap();
+        assert_eq!(
+            saved.overrides.transport.tcp_proxy,
+            Some(meshlink_core::TcpProxy::Quic)
+        );
+        assert!(saved.effective_easytier().unwrap().enable_quic_proxy);
+        assert!(!saved.remote.easytier.as_ref().unwrap().enable_quic_proxy);
+    }
+}
+
+#[test]
 fn compact_layout_keeps_actions_reachable_in_both_languages() {
     for lang in [Language::ZhCn, Language::En] {
         let mut target = Offscreen::new(840., 560., 1.).unwrap();
@@ -274,7 +373,7 @@ fn compact_layout_keeps_actions_reachable_in_both_languages() {
         app.state.speedtest.protocol = SpeedtestProtocol::Udp;
         app.state.speedtest.advanced = true;
         ctx.frame(&mut target, &mut app);
-        click(&mut ctx, s.tr("请求测速", "Request test"));
+        click(&mut ctx, s.tr("请求完整测速", "Request full test"));
         ctx.frame(&mut target, &mut app);
         app.state.navigate(Page::Profiles);
         app.state.profile_page = ProfilePage::Create;

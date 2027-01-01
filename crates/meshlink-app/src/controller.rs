@@ -1,14 +1,18 @@
 use crate::platform::broadcast::LanBroadcastForwarder;
-use crate::state::{AppState, Page, PendingIperf3Prompt, ProfilePage, Session, parse_test_address};
+use crate::state::{
+    AppState, Page, PendingIperf3Prompt, ProfilePage, QuickCheckOutcome, RpcPeer, Session,
+    parse_test_address,
+};
 use async_trait::async_trait;
 use cpui::Waker;
 use meshlink_core::model::PeerTelemetry;
 use meshlink_core::{
     AppConfig, ConfigStorage, ConnectionState, EasyTierProfileConfig, EngineKind, EngineManager,
     EngineStartSpec, HostedConfig, HostedConfigFetcher, HostedFetchOutcome, HostedSyncStatus,
-    IncomingIperf3Request, InviteLink, Iperf3Approval, MeshProfile, MeshSnapshot, RelayBlacklist,
-    RoutePath, RpcClient, RpcServer, RpcServerHandler, SpeedtestDirection, SpeedtestParams,
-    SpeedtestProtocol, SpeedtestSample, SpeedtestSummary, VntProfileConfig, run_client_test,
+    IncomingIperf3Request, InviteLink, Iperf3Approval, MeshProfile, MeshSnapshot, QuickCheckAccess,
+    QuickCheckError, QuickCheckPolicy, RelayBlacklist, RoutePath, RpcClient, RpcServer,
+    RpcServerHandler, SpeedtestDirection, SpeedtestParams, SpeedtestProtocol, SpeedtestSample,
+    SpeedtestSummary, VntProfileConfig, run_client_test,
 };
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -40,6 +44,10 @@ pub enum UiCommand {
         peer_key: String,
         disallowed: bool,
     },
+    QuickCheckPeer {
+        peer_ip: Ipv4Addr,
+        peer_id: String,
+    },
     PingPeer {
         peer_ip: Ipv4Addr,
         peer_id: String,
@@ -60,6 +68,7 @@ pub enum UiCommand {
         reason: Option<String>,
     },
     SavePreferences,
+    SaveNetworkOptions,
     Shutdown,
 }
 
@@ -84,8 +93,15 @@ pub enum UiUpdate {
         fetched_at: String,
     },
     PeerTelemetryUpdated {
+        peer_id: String,
         virtual_ip: Ipv4Addr,
         telemetry: PeerTelemetry,
+        quick: Option<QuickCheckAccess>,
+    },
+    QuickCheckFinished {
+        peer_id: String,
+        address: Ipv4Addr,
+        outcome: QuickCheckOutcome,
     },
     PingResult {
         peer_id: String,
@@ -143,10 +159,32 @@ struct AppRpcHandler {
     nickname: Arc<StdMutex<String>>,
     active_engine: Arc<StdMutex<EngineKind>>,
     local_snapshot: Arc<StdMutex<MeshSnapshot>>,
+    quick_policy: Arc<StdMutex<QuickCheckPolicy>>,
+    has_shared_secret: bool,
 }
 
 #[async_trait]
 impl RpcServerHandler for AppRpcHandler {
+    fn quick_check_access(&self, peer_ip: Ipv4Addr) -> QuickCheckAccess {
+        if !self.tx.scope.is_cancelled()
+            && self
+                .quick_policy
+                .lock()
+                .unwrap()
+                .allows(self.has_shared_secret)
+            && self
+                .local_snapshot
+                .lock()
+                .unwrap()
+                .rpc_owner(peer_ip)
+                .is_some()
+        {
+            QuickCheckAccess::Allowed
+        } else {
+            QuickCheckAccess::Disabled
+        }
+    }
+
     async fn telemetry_for(&self, requester_ip: Ipv4Addr) -> PeerTelemetry {
         let snap = self.local_snapshot.lock().unwrap().clone();
         let route_to_requester: Option<RoutePath> = snap
@@ -242,6 +280,7 @@ pub struct AppController {
     nickname_shared: Arc<StdMutex<String>>,
     active_engine_shared: Arc<StdMutex<EngineKind>>,
     local_snapshot_shared: Arc<StdMutex<MeshSnapshot>>,
+    quick_policy: Arc<StdMutex<QuickCheckPolicy>>,
     updates_tx: Updates,
     updates_rx: Receiver<(CancellationToken, UiUpdate)>,
     worker: StdMutex<Option<(CancellationToken, tokio::task::JoinHandle<()>)>>,
@@ -280,6 +319,7 @@ impl AppController {
                     .unwrap_or(EngineKind::EasyTier),
             )),
             local_snapshot_shared: Arc::new(StdMutex::new(MeshSnapshot::default())),
+            quick_policy: Arc::new(StdMutex::new(config.preferences.quick_checks)),
             updates_tx: Updates {
                 tx: updates_tx,
                 scope: CancellationToken::new(),
@@ -332,9 +372,22 @@ impl AppController {
                     if !state.connection.is_connected() {
                         continue;
                     }
-                    // Preserve RPC-synced nickname, meshlink_version, reverse_route, and jitter across engine polls.
+                    state.rpc_peers.retain(|id, rpc| {
+                        rpc.seen.elapsed() <= crate::state::RPC_PEER_FRESHNESS
+                            && snap.rpc_owner(rpc.address).is_some_and(|n| n.id == *id)
+                    });
+                    state
+                        .quick_records
+                        .retain(|id, r| snap.rpc_owner(r.address).is_some_and(|n| n.id == *id));
+                    // 只有同一在线节点的已验证 RPC 信息可以跨快照保留。
                     for node in &mut snap.nodes {
-                        if let Some(prev) = state.snapshot.nodes.iter().find(|p| p.id == node.id) {
+                        if state.rpc_peers.contains_key(&node.id)
+                            && let Some(prev) = state
+                                .snapshot
+                                .nodes
+                                .iter()
+                                .find(|p| p.id == node.id && p.virtual_ip == node.virtual_ip)
+                        {
                             if node.nickname.is_none() {
                                 node.nickname = prev.nickname.clone();
                             }
@@ -427,19 +480,40 @@ impl AppController {
                     }
                 }
                 UiUpdate::PeerTelemetryUpdated {
+                    peer_id,
                     virtual_ip,
                     telemetry,
+                    quick,
                 } => {
-                    if let Some(node) = state
-                        .snapshot
-                        .nodes
-                        .iter_mut()
-                        .find(|n| n.virtual_ip == Some(virtual_ip))
+                    if telemetry.virtual_ip != Some(virtual_ip)
+                        || telemetry.engine != state.snapshot.engine
+                        || !state
+                            .snapshot
+                            .rpc_owner(virtual_ip)
+                            .is_some_and(|node| node.id == peer_id)
                     {
+                        continue;
+                    }
+                    if let Some(node) = state.snapshot.nodes.iter_mut().find(|n| n.id == peer_id) {
                         node.nickname = Some(telemetry.nickname);
                         node.meshlink_version = Some(telemetry.app_version);
                         node.reverse_route = telemetry.route_to_requester;
+                        state.rpc_peers.insert(
+                            peer_id,
+                            RpcPeer {
+                                address: virtual_ip,
+                                seen: Instant::now(),
+                                quick,
+                            },
+                        );
                     }
+                }
+                UiUpdate::QuickCheckFinished {
+                    peer_id,
+                    address,
+                    outcome,
+                } => {
+                    state.finish_quick_check(peer_id, address, outcome);
                 }
                 UiUpdate::PingResult {
                     peer_id,
@@ -792,14 +866,14 @@ impl AppController {
                     });
                 });
             }
+            UiCommand::QuickCheckPeer { peer_ip, peer_id } => {
+                self.start_quick_check(state, peer_id, peer_ip)
+            }
             UiCommand::PingPeer { peer_ip, peer_id } => {
                 if !state.ready()
                     || state.ping_in_flight.is_some()
                     || !state.snapshot.nodes.iter().any(|n| {
-                        n.id == peer_id
-                            && !n.is_self
-                            && n.is_online
-                            && n.virtual_ip == Some(peer_ip)
+                        n.id == peer_id && state.rpc_peer(n) && n.virtual_ip == Some(peer_ip)
                     })
                 {
                     return;
@@ -846,7 +920,7 @@ impl AppController {
                 parallel_streams,
                 udp_bitrate_bps,
             } => {
-                if state.speedtest.running {
+                if state.speedtest.running || state.quick_in_flight.is_some() {
                     return;
                 }
                 let s = state.strings();
@@ -857,7 +931,7 @@ impl AppController {
                             .snapshot
                             .nodes
                             .iter()
-                            .any(|n| !n.is_self && n.is_online && n.virtual_ip == target_ip))
+                            .any(|n| state.rpc_peer(n) && n.virtual_ip == target_ip))
                 {
                     state.speedtest.error = Some(
                         s.tr("请选择在线好友。", "Choose an online peer.")
@@ -1069,7 +1143,9 @@ impl AppController {
                     let _ = tx.send(decision);
                 }
             }
+            UiCommand::SaveNetworkOptions => self.persist(state),
             UiCommand::SavePreferences => {
+                *self.quick_policy.lock().unwrap() = state.config.preferences.quick_checks;
                 let nick = &state.config.preferences.nickname;
                 *self.nickname_shared.lock().unwrap() = state
                     .current_profile()
@@ -1081,6 +1157,65 @@ impl AppController {
                 self.start_disconnect(state);
             }
         }
+    }
+
+    fn start_quick_check(&self, state: &mut AppState, peer_id: String, address: Ipv4Addr) {
+        let Some(local_ip) = state.local_virtual_ip else {
+            return;
+        };
+        let Some(node) = state
+            .snapshot
+            .nodes
+            .iter()
+            .find(|n| n.id == peer_id && n.virtual_ip == Some(address))
+        else {
+            return;
+        };
+        if state.quick_access(node) != Some(QuickCheckAccess::Allowed)
+            || state.quick_in_flight.is_some()
+            || state.speedtest.running
+            || state.incoming_prompt.is_some()
+            || state.quick_wait(node).is_some()
+        {
+            return;
+        }
+        let Some(profile) = state.current_profile() else {
+            return;
+        };
+        let client = RpcClient::new(
+            profile
+                .remote
+                .active_network_secret(profile.effective_engine()),
+        );
+        let endpoint = SocketAddr::from((address, state.rpc_port()));
+        let tx = self.session_updates();
+        let scope = tx.scope.clone();
+        state.last_quick_start = Some(Instant::now());
+        state.quick_in_flight = Some(peer_id.clone());
+        state.quick_records.remove(&peer_id);
+        self.runtime.spawn(async move {
+            let Some(result) = scope
+                .run_until_cancelled(client.quick_check(endpoint, local_ip))
+                .await
+            else {
+                return;
+            };
+            let outcome = match result {
+                Ok(report) => QuickCheckOutcome::Measured(report),
+                Err(QuickCheckError::Busy) => QuickCheckOutcome::Busy,
+                Err(QuickCheckError::Cooldown) => QuickCheckOutcome::Cooldown,
+                Err(QuickCheckError::Unavailable) => QuickCheckOutcome::Unavailable,
+                Err(QuickCheckError::Transport(error)) => {
+                    tx.send(UiUpdate::Log(format!("Quick check: {error:#}")));
+                    QuickCheckOutcome::Failed
+                }
+            };
+            tx.send(UiUpdate::QuickCheckFinished {
+                peer_id,
+                address,
+                outcome,
+            });
+        });
     }
 
     fn start_connect(&self, state: &mut AppState) {
@@ -1151,6 +1286,7 @@ impl AppController {
         let nick_shared = self.nickname_shared.clone();
         let eng_shared = self.active_engine_shared.clone();
         let snap_shared = self.local_snapshot_shared.clone();
+        let quick_policy = self.quick_policy.clone();
 
         let task = self.runtime.spawn(async move {
             let emit = |u| tx.send(u);
@@ -1160,8 +1296,8 @@ impl AppController {
                 hostname: nickname.clone(),
                 static_ipv4,
                 no_tun: false,
-                easytier: profile.remote.easytier.clone(),
-                vnt: profile.remote.vnt.clone(),
+                easytier: profile.effective_easytier(),
+                vnt: profile.effective_vnt(),
                 disallowed_relays: profile.overrides.disallowed_relays.clone(),
             };
 
@@ -1216,6 +1352,8 @@ impl AppController {
                 nickname: nick_shared,
                 active_engine: eng_shared,
                 local_snapshot: snap_shared,
+                quick_policy,
+                has_shared_secret: !secret.trim().is_empty(),
             });
             let mut announced_ip = vip;
             let mut rpc_started = false;
@@ -1261,30 +1399,32 @@ impl AppController {
                         let snap_res = engine.lock().await.snapshot().await;
                         if let Ok(snap) = snap_res {
                             let my_ip = snap.local_virtual_ip;
-                            if let Some(ip) = my_ip {
-                                if announced_ip != Some(ip) {
-                                    announced_ip = Some(ip);
-                                    emit(UiUpdate::ConnectionChanged(ConnectionState::Connected {
-                                        engine: engine_kind,
-                                        virtual_ip: Some(ip),
-                                    }));
-                                }
-                                if !rpc_started || !bcast_started {
-                                    maybe_start_ip_services(ip, &mut rpc_started, &mut bcast_started).await;
-                                }
+                            if announced_ip != my_ip {
+                                if let Some(srv)=rpc_server.lock().await.take(){srv.stop().await;}
+                                if let Some(fwd)=broadcast.lock().unwrap().take(){fwd.stop();}
+                                rpc_started=false;
+                                bcast_started=!lan_bcast;
+                                announced_ip=my_ip;
+                                emit(UiUpdate::ConnectionChanged(ConnectionState::Connected {
+                                    engine: engine_kind,
+                                    virtual_ip: my_ip,
+                                }));
                             }
-                            let peers_to_sync: Vec<Ipv4Addr> = if tick % 3 == 1 {
+                            if let Some(ip)=my_ip && (!rpc_started || !bcast_started) {
+                                maybe_start_ip_services(ip, &mut rpc_started, &mut bcast_started).await;
+                            }
+                            let peers_to_sync: Vec<(String,Ipv4Addr)> = if tick % 3 == 1 {
                                 snap.nodes
                                     .iter()
                                     .filter(|n| !n.is_self && n.is_online)
-                                    .filter_map(|n| n.virtual_ip)
+                                    .filter_map(|n| {let ip=n.virtual_ip?; snap.rpc_owner(ip).map(|_|(n.id.clone(),ip))})
                                     .collect()
                             } else {
                                 Vec::new()
                             };
                             emit(UiUpdate::Snapshot(snap));
                             if let Some(requester_ip) = my_ip {
-                                for peer_ip in peers_to_sync {
+                                for (peer_id,peer_ip) in peers_to_sync {
                                     let client = rpc_client.clone();
                                     let tx2 = tx.clone();
                                     let cancel = stop.clone();
@@ -1292,10 +1432,9 @@ impl AppController {
                                         let addr = SocketAddr::new(peer_ip.into(), rpc_port);
                                         if let Ok(tel) = client.fetch_telemetry(addr, requester_ip).await {
                                             if cancel.is_cancelled() {return;}
-                                            tx2.send(UiUpdate::PeerTelemetryUpdated {
-                                                virtual_ip: peer_ip,
-                                                telemetry: tel,
-                                            });
+                                            // 仅向确认过的 MeshLink 成员发送扩展探测；旧版仍使用不变的遥测帧。
+                                            let quick = client.quick_check_access(addr).await.ok();
+                                            tx2.send(UiUpdate::PeerTelemetryUpdated {peer_id, virtual_ip:peer_ip,telemetry:tel,quick});
                                         }
                                     });
                                 }

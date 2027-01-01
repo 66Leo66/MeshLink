@@ -1,6 +1,6 @@
 use meshlink_core::{
-    AppConfig, ConfigStorage, EasyTierProfileConfig, EngineKind, HostedConfig,
-    HostedConfigFetcher, HostedFetchOutcome, InviteLink, MeshProfile, RelayBlacklist,
+    AppConfig, ConfigStorage, EasyTierProfileConfig, EngineKind, HostedConfig, HostedConfigFetcher,
+    HostedFetchOutcome, InviteLink, MeshProfile, RelayBlacklist,
 };
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
@@ -107,9 +107,13 @@ dhcp = true
     assert_eq!(cfg1.name, "Friday Gaming");
     assert_eq!(etag1.as_deref(), Some("\"rev-1\""));
 
-    let mut profile = MeshProfile::new_hosted(url.clone(), cfg1, etag1.clone(), sha1.clone(), synced1);
+    let mut profile =
+        MeshProfile::new_hosted(url.clone(), cfg1, etag1.clone(), sha1.clone(), synced1);
     profile.overrides.nickname = Some("Leo".to_string());
-    profile.overrides.disallowed_relays.insert("424242".to_string());
+    profile
+        .overrides
+        .disallowed_relays
+        .insert("424242".to_string());
 
     // 2. Unchanged ETag returns 304 NotModified
     let not_mod = fetcher
@@ -127,7 +131,10 @@ dhcp = true
         .fetch(&url, etag1.as_deref(), Some(&sha1))
         .await
         .unwrap();
-    assert!(matches!(not_mod_sha, HostedFetchOutcome::NotModified { .. }));
+    assert!(matches!(
+        not_mod_sha,
+        HostedFetchOutcome::NotModified { .. }
+    ));
 
     // 4. Server switches to revision 2 in JSON format using VNT engine
     let json_v2 = serde_json::json!({
@@ -190,7 +197,9 @@ fn invite_link_roundtrip_hosted_inline_and_plain_url() {
     assert_eq!(InviteLink::parse(&encoded).unwrap(), hosted);
 
     let plain = InviteLink::parse("  https://example.com/cfg.json  ").unwrap();
-    assert!(matches!(plain, InviteLink::Hosted { url, .. } if url == "https://example.com/cfg.json"));
+    assert!(
+        matches!(plain, InviteLink::Hosted { url, .. } if url == "https://example.com/cfg.json")
+    );
 
     let mut cfg = HostedConfig::default();
     cfg.name = "LAN Night".to_string();
@@ -209,6 +218,30 @@ fn invite_link_roundtrip_hosted_inline_and_plain_url() {
 }
 
 #[test]
+fn local_transport_overrides_survive_remote_updates_and_can_be_cleared() {
+    use meshlink_core::{TcpProxy, VntProfileConfig};
+    let mut cfg = HostedConfig::default();
+    cfg.vnt = Some(VntProfileConfig::default());
+    let mut p = MeshProfile::new_manual(cfg.clone());
+    let initial = p.effective_easytier().unwrap();
+    assert!(!initial.latency_first && !initial.enable_fec);
+    p.overrides.transport.latency_first = Some(true);
+    p.overrides.transport.easytier_fec = Some(true);
+    p.overrides.transport.tcp_proxy = Some(TcpProxy::Quic);
+    p.overrides.transport.vnt_fec = Some(true);
+    cfg.easytier.as_mut().unwrap().enable_kcp_proxy = true;
+    p.apply_remote_update(cfg.clone(), None, "updated".into(), "now".into());
+    let saved: MeshProfile = toml::from_str(&toml::to_string(&p).unwrap()).unwrap();
+    let et = saved.effective_easytier().unwrap();
+    assert!(et.enable_fec && et.latency_first && et.enable_quic_proxy && !et.enable_kcp_proxy);
+    assert!(saved.effective_vnt().unwrap().fec);
+    assert_eq!(saved.remote, cfg);
+    p.overrides.transport = Default::default();
+    assert_eq!(p.effective_easytier(), cfg.easytier);
+    assert_eq!(p.effective_vnt(), cfg.vnt);
+}
+
+#[test]
 fn atomic_config_storage_preserves_profiles_and_overrides() {
     let tmp_dir = std::env::temp_dir().join(format!("meshlink-cfg-test-{}", uuid::Uuid::new_v4()));
     let path = tmp_dir.join("config.toml");
@@ -217,7 +250,8 @@ fn atomic_config_storage_preserves_profiles_and_overrides() {
     let mut app_cfg = AppConfig::default();
     let mut profile = MeshProfile::new_manual(HostedConfig::default());
     profile.overrides.nickname = Some("Alice".to_string());
-    profile.overrides.disallowed_relays = BTreeSet::from(["1001".to_string(), "10.0.0.9".to_string()]);
+    profile.overrides.disallowed_relays =
+        BTreeSet::from(["1001".to_string(), "10.0.0.9".to_string()]);
     let id = app_cfg.upsert_profile(profile);
     storage.save(&app_cfg).unwrap();
 
