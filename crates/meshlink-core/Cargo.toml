@@ -43,6 +43,7 @@ easytier = { path = "../../.deps/EasyTier/easytier", default-features = false, f
     "icmp-proxy",
     "tcp-hole-punch",
     "wrapped-transport",
+    "zstd",
 ] }
 easytier-core = { path = "../../.deps/EasyTier/easytier-core", default-features = false }
 vnt-core = { path = "../../.deps/vnt/vnt-core", default-features = false, features = [

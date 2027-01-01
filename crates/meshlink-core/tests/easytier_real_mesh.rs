@@ -35,6 +35,7 @@ fn make_spec(
             enable_kcp_proxy: false,
             enable_quic_proxy: false,
             enable_fec: false,
+            compress: true,
             disable_p2p: true,
             latency_first: false,
             enable_encryption: true,
@@ -104,6 +105,16 @@ async fn host_port_joins_an_existing_mesh_with_a_custom_dhcp_subnet() {
     config.dhcp = true;
     config.ipv4_cidr = Some("10.182.34.0/24".into());
     client.start(join).await.unwrap();
+    {
+        let instance = client.raw_instance().unwrap();
+        let runtime = instance.runtime_handle().expect("EasyTier data plane");
+        assert_eq!(
+            runtime.runtime_flavor(),
+            tokio::runtime::RuntimeFlavor::MultiThread
+        );
+        assert_eq!(runtime.metrics().num_workers(), 2);
+        assert_ne!(runtime.id(), tokio::runtime::Handle::current().id());
+    }
     let peer = wait_for_node(&client, ip, Duration::from_secs(25)).await;
     assert_eq!(peer.hostname, "existing-host");
     let snap = client.snapshot().await.unwrap();

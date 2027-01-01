@@ -71,7 +71,7 @@ fn peers(ui: &mut Ui<'_>, state: &mut AppState, s: &Strings) {
                 } else {
                     ui.text(s.tr("暂时没有其他好友在线", "No other peers online yet"))
                         .muted();
-                    if let Some(profile) = state.current_profile() {
+                    if let Some(profile) = state.config.active_profile() {
                         profiles::copy_invite(ui, profile, s);
                     }
                 }

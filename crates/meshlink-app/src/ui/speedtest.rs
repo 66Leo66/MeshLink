@@ -250,10 +250,21 @@ pub fn render(ui: &mut Ui<'_>, state: &mut AppState, cmds: &mut Vec<UiCommand>) 
             };
 
         ui.row().w_fill().items_center().gap(12).children(|ui| {
-            if !hint.is_empty() {
-                ui.text(hint).text_sm().muted().w_fill().truncate();
+            if hint.is_empty() {
+                ui.spacer();
+            } else {
+                ui.column().w_fill().gap(2).children(|ui| {
+                    ui.text(hint).text_sm().muted().w_fill().truncate();
+                    if selected_peer.is_some() {
+                        ui.text(s.tr(
+                            "压缩可能使结果偏高。测带宽前，建议双方关闭发送压缩并重连。",
+                            "Compression can inflate results. Turn it off on both PCs and reconnect.",
+                        ))
+                        .text_sm()
+                        .muted();
+                    }
+                });
             }
-            ui.spacer();
             let label = if use_manual {
                 s.btn_start_speedtest
             } else {

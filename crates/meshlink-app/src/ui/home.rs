@@ -184,7 +184,7 @@ fn session(ui: &mut Ui<'_>, state: &mut AppState, cmds: &mut Vec<UiCommand>) {
                     .aria_label(s.tr("复制本机 IP", "Copy your IP"));
             }
             ui.spacer();
-            if let Some(profile) = state.current_profile() {
+            if let Some(profile) = state.config.active_profile() {
                 profiles::copy_invite(ui, profile, s);
             }
         });

@@ -81,6 +81,7 @@ pub enum ProfilePage {
     List,
     Import,
     Create,
+    Edit(String),
     Details(String),
     Transport(String),
 }
@@ -137,14 +138,45 @@ impl Default for SpeedtestUiState {
 }
 
 #[derive(Debug, Clone, Default)]
+pub struct ManualNetworkFields {
+    pub network: String,
+    pub secret: String,
+    pub server: String,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct ProfileFormState {
     pub invite_input: String,
     pub manual_name: String,
     pub manual_engine: EngineKind,
-    pub manual_network: String,
-    pub manual_secret: String,
-    pub manual_server: String,
+    pub easytier: ManualNetworkFields,
+    pub vnt: ManualNetworkFields,
     pub error: Option<String>,
+}
+
+impl ProfileFormState {
+    pub fn for_edit(profile: &MeshProfile) -> Self {
+        let mut form = Self {
+            manual_name: profile.remote.name.clone(),
+            manual_engine: profile.effective_engine(),
+            ..Default::default()
+        };
+        if let Some(cfg) = &profile.remote.easytier {
+            form.easytier = ManualNetworkFields {
+                network: cfg.network_name.clone(),
+                secret: cfg.network_secret.clone(),
+                server: cfg.peers.join(", "),
+            };
+        }
+        if let Some(cfg) = &profile.remote.vnt {
+            form.vnt = ManualNetworkFields {
+                network: cfg.network_code.clone(),
+                secret: cfg.password.clone(),
+                server: cfg.server_addrs.join(", "),
+            };
+        }
+        form
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -360,6 +392,12 @@ impl AppState {
         self.peer_from_home = false;
         self.selected_node_id = None;
         self.settings_page = SettingsPage::General;
+        if matches!(
+            self.profile_page,
+            ProfilePage::Edit(_) | ProfilePage::Create
+        ) {
+            self.profile_form = ProfileFormState::default();
+        }
         self.profile_page = ProfilePage::List;
         self.speedtest.history_open = false;
         self.speedtest.chart_open = false;

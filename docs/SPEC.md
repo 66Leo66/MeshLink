@@ -59,6 +59,7 @@ listeners = ["tcp://0.0.0.0:11010", "udp://0.0.0.0:11010"]
 enable_kcp_proxy = false
 enable_quic_proxy = false
 enable_udp_fec = false
+compress = true # zstd
 disable_p2p = false
 latency_first = false
 enable_encryption = true
@@ -71,7 +72,7 @@ password = "change-me-shared-secret"
 cert_mode = "insecure" # "insecure" | "strict" (matches VNT cert modes)
 udp_stun = []
 tcp_stun = []
-compress = false
+compress = true # LZ4
 fec = false
 mtu = 1380
 ```
@@ -83,12 +84,15 @@ Remote hosted config updates MUST NEVER overwrite a friend's local choices:
 - `disallowed_relays: BTreeSet<String>` — Peer identifiers blocked from acting as transit relays (EasyTier peer ID string or virtual IPv4; VNT virtual IPv4).
 - `engine_override: Option<EngineKind>` — Optional local engine selection override.
 - `static_ipv4: Option<String>` — Optional local static virtual IP override.
+- `transport.easytier_compress`, `transport.vnt_compress`: `Option<bool>` — Override outgoing compression separately per engine. Unset follows the corresponding profile's `compress` value (defaults to `true` if absent; explicit `false` is preserved).
 - `auto_connect: bool` — Optional local preference.
 
 When a remote hosted config changes (detected via HTTP `ETag` `304 Not Modified` or body SHA-256 mismatch):
 1. Validate `schema_version == 1` and active engine parameters.
 2. Persist the updated remote snapshot atomically alongside the unchanged `LocalOverrides`.
 3. Notify the UI and optionally trigger reconnect if network-affecting fields changed while connected (or flag "Update available" with one-click Apply/Reconnect).
+
+Local manual profiles, including inline imports, are editable in place. Saving validates the draft before updating the saved snapshot. It preserves the local profile ID, other engine settings, and connection overrides. An active session keeps its original parameters until the user reconnects. Both inline invitations and the hosted JSON clipboard export use the saved profile ID and shared engine configuration, excluding local overrides and the inactive engine’s credentials. Exporting a file does not upload it or change the profile source. Import the hosted URL to start synchronization.
 
 ### 3.3 Persistence (`AppConfig`)
 

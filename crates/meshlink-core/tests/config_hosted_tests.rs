@@ -218,6 +218,39 @@ fn invite_link_roundtrip_hosted_inline_and_plain_url() {
 }
 
 #[test]
+fn compression_defaults_on_for_both_engines_and_respects_explicit_opt_out() {
+    let legacy = HostedConfig::parse_auto(
+        r#"
+name = "Friends"
+[easytier]
+network_name = "friends"
+[vnt]
+network_code = "friends"
+server_addrs = ["127.0.0.1:29872"]
+"#,
+        None,
+    )
+    .unwrap();
+    for cfg in [HostedConfig::default(), legacy] {
+        assert!(cfg.easytier.unwrap().compress);
+        assert!(cfg.vnt.unwrap().compress);
+    }
+
+    let disabled = HostedConfig::parse_auto(
+        r#"{
+            "name": "Friends",
+            "easytier": {"network_name": "friends", "compress": false},
+            "vnt": {"network_code": "friends", "compress": false}
+        }"#,
+        None,
+    )
+    .unwrap();
+    let profile = MeshProfile::new_manual(disabled);
+    assert!(!profile.effective_easytier().unwrap().compress);
+    assert!(!profile.effective_vnt().unwrap().compress);
+}
+
+#[test]
 fn local_transport_overrides_survive_remote_updates_and_can_be_cleared() {
     use meshlink_core::{TcpProxy, VntProfileConfig};
     let mut cfg = HostedConfig::default();
@@ -227,14 +260,19 @@ fn local_transport_overrides_survive_remote_updates_and_can_be_cleared() {
     assert!(!initial.latency_first && !initial.enable_fec);
     p.overrides.transport.latency_first = Some(true);
     p.overrides.transport.easytier_fec = Some(true);
+    p.overrides.transport.easytier_compress = Some(false);
     p.overrides.transport.tcp_proxy = Some(TcpProxy::Quic);
     p.overrides.transport.vnt_fec = Some(true);
+    p.overrides.transport.vnt_compress = Some(true);
     cfg.easytier.as_mut().unwrap().enable_kcp_proxy = true;
+    cfg.vnt.as_mut().unwrap().compress = false;
     p.apply_remote_update(cfg.clone(), None, "updated".into(), "now".into());
     let saved: MeshProfile = toml::from_str(&toml::to_string(&p).unwrap()).unwrap();
     let et = saved.effective_easytier().unwrap();
     assert!(et.enable_fec && et.latency_first && et.enable_quic_proxy && !et.enable_kcp_proxy);
-    assert!(saved.effective_vnt().unwrap().fec);
+    assert!(!et.compress);
+    let vnt = saved.effective_vnt().unwrap();
+    assert!(vnt.fec && vnt.compress);
     assert_eq!(saved.remote, cfg);
     p.overrides.transport = Default::default();
     assert_eq!(p.effective_easytier(), cfg.easytier);

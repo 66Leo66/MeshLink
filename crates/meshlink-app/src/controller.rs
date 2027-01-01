@@ -7,12 +7,12 @@ use async_trait::async_trait;
 use cpui::Waker;
 use meshlink_core::model::PeerTelemetry;
 use meshlink_core::{
-    AppConfig, ConfigStorage, ConnectionState, EasyTierProfileConfig, EngineKind, EngineManager,
-    EngineStartSpec, HostedConfig, HostedConfigFetcher, HostedFetchOutcome, HostedSyncStatus,
-    IncomingIperf3Request, InviteLink, Iperf3Approval, MeshProfile, MeshSnapshot, QuickCheckAccess,
-    QuickCheckError, QuickCheckPolicy, RelayBlacklist, RoutePath, RpcClient, RpcServer,
-    RpcServerHandler, SpeedtestDirection, SpeedtestParams, SpeedtestProtocol, SpeedtestSample,
-    SpeedtestSummary, VntProfileConfig, run_client_test,
+    AppConfig, ConfigStorage, ConnectionState, EngineKind, EngineManager, EngineStartSpec,
+    HostedConfig, HostedConfigFetcher, HostedFetchOutcome, HostedSyncStatus, IncomingIperf3Request,
+    InviteLink, Iperf3Approval, MeshProfile, MeshSnapshot, QuickCheckAccess, QuickCheckError,
+    QuickCheckPolicy, RelayBlacklist, RoutePath, RpcClient, RpcServer, RpcServerHandler,
+    SpeedtestDirection, SpeedtestParams, SpeedtestProtocol, SpeedtestSample, SpeedtestSummary,
+    run_client_test,
 };
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -31,13 +31,7 @@ pub enum UiCommand {
     },
     ConnectProfile(String),
     RemoveProfile(String),
-    CreateManualProfile {
-        name: String,
-        engine: EngineKind,
-        network: String,
-        secret: String,
-        server: String,
-    },
+    SaveManualProfile,
     CheckHostedUpdate,
     ApplyPendingUpdate,
     SetPeerRelayDisallowed {
@@ -705,6 +699,100 @@ impl AppController {
         }
     }
 
+    fn save_manual_profile(&self, state: &mut AppState) {
+        if state.connection.is_busy()
+            || state.import_task.is_some()
+            || state.relay_pending.is_some()
+        {
+            return;
+        }
+        let existing = match &state.profile_page {
+            ProfilePage::Create => None,
+            ProfilePage::Edit(id) => {
+                let Some(profile) = state.config.profiles.iter_mut().find(|p| {
+                    &p.id == id && matches!(p.source, meshlink_core::ProfileSource::Manual)
+                }) else {
+                    state.navigate(Page::Profiles);
+                    return;
+                };
+                Some(profile)
+            }
+            _ => return,
+        };
+        let mut cfg = existing
+            .as_ref()
+            .map(|p| p.remote.clone())
+            .unwrap_or_default();
+        let form = &state.profile_form;
+        cfg.engine = form.manual_engine;
+        let (fields, network, secret, servers) = match cfg.engine {
+            EngineKind::EasyTier => {
+                let et = cfg.easytier.get_or_insert_default();
+                (
+                    &form.easytier,
+                    &mut et.network_name,
+                    &mut et.network_secret,
+                    &mut et.peers,
+                )
+            }
+            EngineKind::Vnt => {
+                let vnt = cfg.vnt.get_or_insert_default();
+                (
+                    &form.vnt,
+                    &mut vnt.network_code,
+                    &mut vnt.password,
+                    &mut vnt.server_addrs,
+                )
+            }
+        };
+        if fields.network != *network {
+            *network = fields.network.trim().to_string();
+        }
+        secret.clone_from(&fields.secret);
+        if fields.server != servers.join(", ") {
+            *servers = fields
+                .server
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+        }
+        if form.manual_name.trim().is_empty() {
+            cfg.name.clone_from(network);
+        } else if form.manual_name != cfg.name {
+            cfg.name = form.manual_name.trim().to_string();
+        }
+        if let Err(err) = cfg.validate() {
+            state.push_log(err.to_string());
+            state.profile_form.error = Some(
+                state
+                    .strings()
+                    .tr(
+                        "请检查网络名称和服务器地址。",
+                        "Check the network name and server address.",
+                    )
+                    .into(),
+            );
+            return;
+        }
+        if let Some(profile) = existing {
+            // 仅更新保存的配置；在线会话继续使用连接时的引擎和密钥。
+            if profile.effective_engine() == cfg.engine {
+                cfg.engine = profile.remote.engine;
+            } else {
+                profile.overrides.engine_override = None;
+            }
+            profile.remote = cfg;
+            let id = profile.id.clone();
+            state.navigate(Page::Profiles);
+            state.profile_page = ProfilePage::Details(id);
+            self.persist(state);
+        } else {
+            self.store_profile(state, MeshProfile::new_manual(cfg), false);
+        }
+    }
+
     fn session_updates(&self) -> Updates {
         match self.worker.lock().unwrap().as_ref() {
             Some((token, _)) => self.updates_tx.scoped(token),
@@ -740,65 +828,7 @@ impl AppController {
                     self.persist(state);
                 }
             }
-            UiCommand::CreateManualProfile {
-                name,
-                engine,
-                network,
-                secret,
-                server,
-            } => {
-                let mut cfg = HostedConfig::default();
-                cfg.name = if name.trim().is_empty() {
-                    network.trim().to_string()
-                } else {
-                    name.trim().to_string()
-                };
-                cfg.engine = engine;
-                match engine {
-                    EngineKind::EasyTier => {
-                        let peers = server
-                            .split(',')
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string)
-                            .collect();
-                        cfg.easytier = Some(EasyTierProfileConfig {
-                            network_name: network.trim().to_string(),
-                            network_secret: secret,
-                            peers,
-                            ..Default::default()
-                        });
-                    }
-                    EngineKind::Vnt => {
-                        let addrs = server
-                            .split(',')
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string)
-                            .collect();
-                        cfg.vnt = Some(VntProfileConfig {
-                            network_code: network.trim().to_string(),
-                            password: secret,
-                            server_addrs: addrs,
-                            ..Default::default()
-                        });
-                    }
-                }
-                if let Err(err) = cfg.validate() {
-                    state.push_log(err.to_string());
-                    state.profile_form.error = Some(
-                        state
-                            .strings()
-                            .tr(
-                                "请检查网络名称和服务器地址。",
-                                "Check the network name and server address.",
-                            )
-                            .to_string(),
-                    );
-                    return;
-                }
-                self.store_profile(state, MeshProfile::new_manual(cfg), false);
-            }
+            UiCommand::SaveManualProfile => self.save_manual_profile(state),
             UiCommand::CheckHostedUpdate => {
                 if !state.sync_in_flight
                     && let Some(profile) = state
@@ -1641,6 +1671,94 @@ impl AppController {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manual_edits_preserve_identity_preferences_and_the_connected_session() {
+        use crate::state::ProfileFormState;
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let path =
+            std::env::temp_dir().join(format!("meshlink-edit-{}.toml", uuid::Uuid::new_v4()));
+        let mut state = AppState::default();
+        let ctrl = AppController::new(&state.config, ConfigStorage::new(&path)).unwrap();
+        state.navigate(Page::Profiles);
+        state.profile_page = ProfilePage::Create;
+        state.profile_form.easytier.network = "original".into();
+        state.profile_form.easytier.secret = "old secret".into();
+        ctrl.dispatch(&mut state, UiCommand::SaveManualProfile);
+        let profile = state.config.active_profile_mut().unwrap();
+        let id = profile.id.clone();
+        assert_eq!(profile.remote.name, "original");
+        profile.overrides.transport.easytier_compress = Some(false);
+        profile.overrides.disallowed_relays.insert("123".into());
+        profile.remote.easytier.as_mut().unwrap().mtu = 1300;
+        profile.remote.easytier.as_mut().unwrap().network_name = "original ".into();
+        let mut expected = profile.clone();
+        state.session = Some(Session {
+            profile: profile.clone(),
+            rpc_port: state.config.preferences.rpc_port,
+            broadcast: state.config.preferences.lan_broadcast_forward,
+        });
+        state.connection = ConnectionState::Connected {
+            engine: EngineKind::EasyTier,
+            virtual_ip: None,
+        };
+        state.profile_page = ProfilePage::Edit(id.clone());
+        state.profile_form = ProfileFormState::for_edit(&expected);
+        state.profile_form.manual_name = "Updated".into();
+        ctrl.dispatch(&mut state, UiCommand::SaveManualProfile);
+        expected.remote.name = "Updated".into();
+        assert_eq!(state.config.active_profile(), Some(&expected));
+
+        state.profile_page = ProfilePage::Edit(id.clone());
+        state.profile_form = ProfileFormState::for_edit(&expected);
+        state.profile_form.easytier.network = " friends ".into();
+        state.profile_form.easytier.secret = " new secret ".into();
+        state.profile_form.easytier.server = "relay.test:1234, , udp://relay.test:5678".into();
+        ctrl.dispatch(&mut state, UiCommand::SaveManualProfile);
+        let et = expected.remote.easytier.as_mut().unwrap();
+        et.network_name = "friends".into();
+        et.network_secret = " new secret ".into();
+        et.peers = vec!["relay.test:1234".into(), "udp://relay.test:5678".into()];
+        assert_eq!(state.config.profiles, [expected.clone()]);
+        assert_eq!(state.config.active_profile(), Some(&expected));
+        assert_eq!(state.profile_page, ProfilePage::Details(id.clone()));
+        assert!(state.profile_form.easytier.secret.is_empty());
+        assert!(state.connection.is_connected() && state.needs_reconnect());
+        assert_eq!(
+            state
+                .current_profile()
+                .unwrap()
+                .remote
+                .active_network_secret(EngineKind::EasyTier),
+            "old secret"
+        );
+        assert_eq!(ctrl.storage.load().unwrap(), state.config);
+
+        state.profile_page = ProfilePage::Edit(id.clone());
+        state.profile_form = ProfileFormState::for_edit(&expected);
+        state.profile_form.manual_engine = EngineKind::Vnt;
+        state.profile_form.vnt.network = "vnt-game".into();
+        state.profile_form.vnt.server.clear();
+        ctrl.dispatch(&mut state, UiCommand::SaveManualProfile);
+        assert!(state.profile_form.error.is_some());
+        assert_eq!(state.config.active_profile(), Some(&expected));
+        state.profile_form.vnt.server = "127.0.0.1:29872".into();
+        state.profile_form.vnt.secret = "vnt password".into();
+        ctrl.dispatch(&mut state, UiCommand::SaveManualProfile);
+        let saved = ctrl.storage.load().unwrap();
+        let profile = saved.active_profile().unwrap();
+        assert_eq!(saved.profiles.len(), 1);
+        assert_eq!(profile.id, id);
+        assert_eq!(profile.effective_engine(), EngineKind::Vnt);
+        assert_eq!(profile.remote.easytier, expected.remote.easytier);
+        assert_eq!(
+            profile.remote.active_network_secret(EngineKind::Vnt),
+            "vnt password"
+        );
+        assert_eq!(profile.overrides, expected.overrides);
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn completed_events_from_cancelled_operations_are_discarded() {

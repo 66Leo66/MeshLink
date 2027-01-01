@@ -39,6 +39,8 @@ pub struct EasyTierProfileConfig {
     pub enable_quic_proxy: bool,
     #[serde(default, rename = "enable_udp_fec", alias = "enable_fec")]
     pub enable_fec: bool,
+    #[serde(default = "default_true")]
+    pub compress: bool,
     #[serde(default)]
     pub disable_p2p: bool,
     #[serde(default)]
@@ -61,6 +63,7 @@ impl Default for EasyTierProfileConfig {
             enable_kcp_proxy: false,
             enable_quic_proxy: false,
             enable_fec: false,
+            compress: true,
             disable_p2p: false,
             latency_first: false,
             enable_encryption: true,
@@ -82,7 +85,7 @@ pub struct VntProfileConfig {
     pub udp_stun: Vec<String>,
     #[serde(default)]
     pub tcp_stun: Vec<String>,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub compress: bool,
     #[serde(default)]
     pub fec: bool,
@@ -99,7 +102,7 @@ impl Default for VntProfileConfig {
             cert_mode: VntCertMode::Insecure,
             udp_stun: Vec::new(),
             tcp_stun: Vec::new(),
-            compress: false,
+            compress: true,
             fec: false,
             mtu: DEFAULT_MTU,
         }
@@ -246,9 +249,13 @@ pub struct TransportOverrides {
     #[serde(default)]
     pub easytier_fec: Option<bool>,
     #[serde(default)]
+    pub easytier_compress: Option<bool>,
+    #[serde(default)]
     pub tcp_proxy: Option<TcpProxy>,
     #[serde(default)]
     pub vnt_fec: Option<bool>,
+    #[serde(default)]
+    pub vnt_compress: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -345,6 +352,7 @@ impl MeshProfile {
         let local = &self.overrides.transport;
         cfg.latency_first = local.latency_first.unwrap_or(cfg.latency_first);
         cfg.enable_fec = local.easytier_fec.unwrap_or(cfg.enable_fec);
+        cfg.compress = local.easytier_compress.unwrap_or(cfg.compress);
         if let Some(proxy) = local.tcp_proxy {
             cfg.enable_kcp_proxy = proxy == TcpProxy::Kcp;
             cfg.enable_quic_proxy = proxy == TcpProxy::Quic;
@@ -354,7 +362,9 @@ impl MeshProfile {
 
     pub fn effective_vnt(&self) -> Option<VntProfileConfig> {
         let mut cfg = self.remote.vnt.clone()?;
-        cfg.fec = self.overrides.transport.vnt_fec.unwrap_or(cfg.fec);
+        let local = &self.overrides.transport;
+        cfg.fec = local.vnt_fec.unwrap_or(cfg.fec);
+        cfg.compress = local.vnt_compress.unwrap_or(cfg.compress);
         Some(cfg)
     }
 

@@ -4,12 +4,12 @@ use rustp2p_core::route_table::{Protocol, RouteKey};
 use std::collections::HashSet;
 use std::net::Ipv4Addr;
 use vnt_core::context::config::DeviceMode;
-use vnt_core::tls::verifier::CertValidationMode;
 use vnt_core::internal_bench::{Route, RouteTable};
+use vnt_core::tls::verifier::CertValidationMode;
 
 #[test]
 fn vnt_engine_builds_valid_config_for_no_tun_and_tun_modes() {
-    let profile = VntProfileConfig {
+    let mut profile = VntProfileConfig {
         network_code: "friends-vnt".to_string(),
         server_addrs: vec!["tcp://127.0.0.1:29872".to_string()],
         password: "secret".to_string(),
@@ -36,8 +36,10 @@ fn vnt_engine_builds_valid_config_for_no_tun_and_tun_modes() {
     assert_eq!(no_tun_cfg.mtu, Some(1400));
     assert_eq!(no_tun_cfg.ip.unwrap().ip(), Ipv4Addr::new(10, 26, 0, 10));
 
+    profile.compress = false;
     let tun_cfg = VntEngine::build_vnt_config(&profile, "alice-pc", None, false).unwrap();
     assert_eq!(tun_cfg.device_mode, DeviceMode::Tun);
+    assert!(!tun_cfg.compress);
 }
 
 #[test]
@@ -120,7 +122,8 @@ async fn vnt_engine_starts_and_stops_with_real_invite_profile() {
     let mut engine = VntEngine::new();
     let spec = EngineStartSpec {
         engine: EngineKind::Vnt,
-        hostname: "player-one-with-a-very-long-display-name-0123456789abcdefghijklmnopqrstuvwxyz".to_string(),
+        hostname: "player-one-with-a-very-long-display-name-0123456789abcdefghijklmnopqrstuvwxyz"
+            .to_string(),
         static_ipv4: None,
         no_tun: true,
         easytier: config.easytier,
@@ -128,7 +131,10 @@ async fn vnt_engine_starts_and_stops_with_real_invite_profile() {
         disallowed_relays: BTreeSet::new(),
     };
 
-    engine.start(spec).await.expect("VNT engine should start without panicking");
+    engine
+        .start(spec)
+        .await
+        .expect("VNT engine should start without panicking");
     let snap = engine.snapshot().await.expect("snapshot should succeed");
     assert_eq!(snap.engine, EngineKind::Vnt);
     engine

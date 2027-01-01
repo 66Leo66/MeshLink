@@ -3,16 +3,17 @@ mod transport;
 use self::transport::transport;
 use crate::controller::UiCommand;
 use crate::i18n::Strings;
-use crate::state::{AppState, Page, ProfilePage};
+use crate::state::{AppState, Page, ProfileFormState, ProfilePage};
 use cpui::{IconName, Ui};
-use meshlink_core::{EngineKind, HostedSyncStatus, InviteLink, MeshProfile};
+use meshlink_core::{EngineKind, HostedConfig, HostedSyncStatus, InviteLink, MeshProfile};
 use std::time::Duration;
 
 pub fn render(ui: &mut Ui<'_>, state: &mut AppState, cmds: &mut Vec<UiCommand>) {
     match state.profile_page.clone() {
         ProfilePage::List => networks(ui, state, cmds),
         ProfilePage::Import => invite(ui, state, cmds, false),
-        ProfilePage::Create => create(ui, state, cmds),
+        ProfilePage::Create => manual(ui, state, cmds, None),
+        ProfilePage::Edit(id) => manual(ui, state, cmds, Some(&id)),
         ProfilePage::Details(id) => details(ui, state, cmds, &id),
         ProfilePage::Transport(id) => transport(ui, state, cmds, &id),
     }
@@ -331,6 +332,58 @@ pub fn reconnect(ui: &mut Ui<'_>, state: &AppState, cmds: &mut Vec<UiCommand>) {
     });
 }
 
+// 切换引擎后本机仍保留另一套参数，分享时不能把它的密钥一起发出去。
+fn shared_manual_config(profile: &MeshProfile) -> HostedConfig {
+    let mut cfg = profile.remote.clone();
+    cfg.profile_id.clone_from(&profile.id);
+    cfg.engine = profile.effective_engine();
+    match cfg.engine {
+        EngineKind::EasyTier => cfg.vnt = None,
+        EngineKind::Vnt => cfg.easytier = None,
+    }
+    cfg
+}
+
+fn hosted_json(profile: &MeshProfile) -> anyhow::Result<String> {
+    let cfg = shared_manual_config(profile);
+    cfg.validate()?;
+    Ok(serde_json::to_string_pretty(&cfg)?)
+}
+
+fn copy_hosted_config(ui: &mut Ui<'_>, profile: &MeshProfile, s: &Strings) {
+    let key = ("hosted-config", &profile.id);
+    if let Some(result) = ui.take_copy_result(key) {
+        if result == cpui::CopyOutcome::Copied {
+            ui.toast(s.tr(
+                "已复制配置，请保存为 meshlink.json。",
+                "Configuration copied. Save it as meshlink.json.",
+            ));
+        } else {
+            ui.toast(s.tr("无法写入剪贴板。", "Could not write to the clipboard."))
+                .danger();
+        }
+    }
+    let button = ui
+        .button(s.tr("复制托管配置", "Copy hosted config"))
+        .outline()
+        .response();
+    if ui.popconfirm(&button, s.tr("复制 JSON 配置？", "Copy JSON configuration?"))
+        .description(s.tr(
+            "配置包含组网密钥。请妥善保管文件和链接。此操作不会上传配置。",
+            "The file includes the network secret. Keep it and its URL private. Nothing is uploaded.",
+        ))
+        .confirm(s.tr("复制", "Copy"))
+        .confirmed()
+    {
+        match hosted_json(profile) {
+            Ok(json) => ui.copy_text_with_id(key, json),
+            Err(_) => {
+                ui.toast(s.tr("无法生成托管配置。", "Could not create the configuration.")).danger();
+            }
+        }
+    }
+}
+
 pub fn copy_invite(ui: &mut Ui<'_>, profile: &MeshProfile, s: &Strings) {
     use cpui::CopyOutcome;
     let key = ("invite", &profile.id);
@@ -380,7 +433,9 @@ pub fn copy_invite(ui: &mut Ui<'_>, profile: &MeshProfile, s: &Strings) {
                 Some(profile.remote.name.clone()),
                 last_sha256.clone(),
             ),
-            meshlink_core::ProfileSource::Manual => InviteLink::inline(profile.remote.clone()),
+            meshlink_core::ProfileSource::Manual => {
+                InviteLink::inline(shared_manual_config(profile))
+            }
         };
         match invite.encode() {
             Ok(link) => ui.copy_text_with_id(key, link),
@@ -461,14 +516,30 @@ fn details(ui: &mut Ui<'_>, state: &mut AppState, cmds: &mut Vec<UiCommand>, id:
             sync(ui, state, cmds);
         }
     }
-    if ui
-        .button(s.tr("连接优化", "Connection tuning"))
-        .outline()
-        .icon(IconName::Settings)
-        .clicked()
-    {
-        state.profile_page = ProfilePage::Transport(id.into());
-    }
+    ui.row().w_fill().items_center().gap(10).children(|ui| {
+        if profile.hosted_url().is_none()
+            && ui
+                .button(s.tr("编辑网络", "Edit network"))
+                .outline()
+                .icon(IconName::Edit)
+                .disabled(locked)
+                .clicked()
+        {
+            state.profile_form = ProfileFormState::for_edit(profile);
+            state.profile_page = ProfilePage::Edit(id.into());
+        }
+        if ui
+            .button(s.tr("连接优化", "Connection tuning"))
+            .outline()
+            .icon(IconName::Settings)
+            .clicked()
+        {
+            state.profile_page = ProfilePage::Transport(id.into());
+        }
+        if profile.hosted_url().is_none() {
+            copy_hosted_config(ui, profile, s);
+        }
+    });
     if live && state.needs_reconnect() && !locked {
         reconnect(ui, state, cmds);
     }
@@ -545,89 +616,149 @@ pub fn sync(ui: &mut Ui<'_>, state: &AppState, cmds: &mut Vec<UiCommand>) {
     });
 }
 
-fn create(ui: &mut Ui<'_>, state: &mut AppState, cmds: &mut Vec<UiCommand>) {
+fn manual(ui: &mut Ui<'_>, state: &mut AppState, cmds: &mut Vec<UiCommand>, edit_id: Option<&str>) {
     let s = state.strings();
-    back(ui, state);
+    let mut cancel = false;
+    if edit_id.is_some() {
+        ui.title(s.tr("编辑网络", "Edit network"));
+        cancel = super::dialogs::back_pressed(ui);
+    } else {
+        back(ui, state);
+        ui.title(s.manual_card_title);
+    }
     let danger = ui.theme().danger;
-    ui.title(s.manual_card_title);
+    let locked =
+        state.import_task.is_some() || state.connection.is_busy() || state.relay_pending.is_some();
     let form = &mut state.profile_form;
     ui.column().w_fill().gap(12).children(|ui| {
-        ui.segmented(&mut form.manual_engine).children(|seg| {
-            seg.item(EngineKind::EasyTier, "EasyTier");
-            seg.item(EngineKind::Vnt, "VNT");
-        });
+        if ui
+            .segmented(&mut form.manual_engine)
+            .aria_label(s.field_engine)
+            .children(|seg| {
+                seg.item(EngineKind::EasyTier, "EasyTier");
+                seg.item(EngineKind::Vnt, "VNT");
+            })
+        {
+            form.error = None;
+        }
         let vnt = form.manual_engine == EngineKind::Vnt;
+        let fields = if vnt {
+            &mut form.vnt
+        } else {
+            &mut form.easytier
+        };
         let network = if vnt {
             s.tr("组网码", "Network code")
         } else {
             s.tr("网络名称", "Network name")
         };
-        ui.row().w_fill().gap(16).children(|ui| {
-            ui.field(network).children(|ui| {
-                ui.text_input(&mut form.manual_network)
-                    .autofocus()
+        ui.key((edit_id, vnt), |ui| {
+            ui.row().w_fill().gap(16).children(|ui| {
+                ui.field(network)
+                    .children(|ui| ui.text_input(&mut fields.network).autofocus().response());
+                ui.field(s.tr("显示名称（可选）", "Display name (optional)"))
+                    .children(|ui| {
+                        ui.text_input(&mut form.manual_name)
+                            .placeholder(s.placeholder_display_name)
+                            .response()
+                    });
+            });
+            ui.field(if vnt {
+                s.tr("密码（可选）", "Password (optional)")
+            } else {
+                s.tr("共享密钥（可选）", "Shared secret (optional)")
+            })
+            .children(|ui| {
+                ui.text_input(&mut fields.secret)
+                    .password()
+                    .revealable()
                     .response()
             });
-            ui.field(s.tr("显示名称（可选）", "Display name (optional)"))
-                .children(|ui| {
-                    ui.text_input(&mut form.manual_name)
-                        .placeholder(s.placeholder_display_name)
-                        .response()
-                });
-        });
-        ui.field(if vnt {
-            s.tr("密码（可选）", "Password (optional)")
-        } else {
-            s.tr("共享密钥（可选）", "Shared secret (optional)")
-        })
-        .children(|ui| {
-            ui.text_input(&mut form.manual_secret)
-                .password()
-                .revealable()
-                .response()
-        });
-        let server_label = if vnt {
-            s.tr(
-                "服务器地址（多个用逗号分隔）",
-                "Server addresses (comma-separated)",
-            )
-        } else {
-            s.tr(
-                "中继地址（可选，多个用逗号分隔）",
-                "Relay addresses (optional, comma-separated)",
-            )
-        };
-        ui.field(server_label).children(|ui| {
-            ui.text_input(&mut form.manual_server)
-                .placeholder(if vnt {
-                    "vnt2.rustvnt.com:29872"
-                } else {
-                    "tcp://relay.example.com:11010"
-                })
-                .response()
+            let server_label = if vnt {
+                s.tr(
+                    "服务器地址（多个用逗号分隔）",
+                    "Server addresses (comma-separated)",
+                )
+            } else {
+                s.tr(
+                    "中继地址（可选，多个用逗号分隔）",
+                    "Relay addresses (optional, comma-separated)",
+                )
+            };
+            ui.field(server_label).children(|ui| {
+                ui.text_input(&mut fields.server)
+                    .placeholder(if vnt {
+                        "vnt2.rustvnt.com:29872"
+                    } else {
+                        "tcp://relay.example.com:11010"
+                    })
+                    .response()
+            });
         });
         if let Some(error) = &form.error {
             ui.text(error).text_color(danger);
+        } else if edit_id.is_some() {
+            ui.text(s.tr(
+                "已发出的邀请不会自动更新。更改组网信息后，请重新分享邀请。",
+                "Existing invites won't update. Share a new invite after changing network details.",
+            ))
+            .muted()
+            .text_sm();
         }
-        let invalid = form.manual_network.trim().is_empty()
-            || (vnt
-                && !form
-                    .manual_server
-                    .split(',')
-                    .any(|item| !item.trim().is_empty()));
-        if ui
-            .button(s.tr("保存网络", "Save network"))
-            .primary()
-            .disabled(invalid || state.import_task.is_some() || state.connection.is_busy())
-            .clicked()
-        {
-            cmds.push(UiCommand::CreateManualProfile {
-                name: form.manual_name.clone(),
-                engine: form.manual_engine,
-                network: form.manual_network.clone(),
-                secret: form.manual_secret.clone(),
-                server: form.manual_server.clone(),
-            });
-        }
+        let invalid = fields.network.trim().is_empty()
+            || (vnt && !fields.server.split(',').any(|item| !item.trim().is_empty()));
+        ui.row().items_center().gap(10).children(|ui| {
+            let save = if edit_id.is_some() {
+                s.tr("保存修改", "Save changes")
+            } else {
+                s.tr("保存网络", "Save network")
+            };
+            if ui
+                .button(save)
+                .primary()
+                .disabled(invalid || locked)
+                .clicked()
+            {
+                cmds.push(UiCommand::SaveManualProfile);
+            }
+            if edit_id.is_some() && ui.button(s.tr("取消", "Cancel")).ghost().clicked() {
+                cancel = true;
+            }
+        });
     });
+    if cancel && let Some(id) = edit_id {
+        state.navigate(Page::Profiles);
+        state.profile_page = ProfilePage::Details(id.into());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hosted_export_only_contains_the_shared_engine_and_preserves_the_local_id() {
+        let mut profile = MeshProfile::new_manual(HostedConfig::default());
+        profile.remote.profile_id.clear();
+        profile.overrides.transport.easytier_compress = Some(false);
+        profile.remote.easytier.as_mut().unwrap().network_secret = "et-only".into();
+        profile.remote.vnt.as_mut().unwrap().password = "vnt-only".into();
+        for engine in [EngineKind::EasyTier, EngineKind::Vnt] {
+            profile.overrides.engine_override = Some(engine);
+            let json = hosted_json(&profile).unwrap();
+            let config = HostedConfig::parse_auto(&json, None).unwrap();
+            assert_eq!(config.profile_id, profile.id);
+            assert_eq!(config.engine, engine);
+            assert_eq!(config.easytier.is_some(), engine == EngineKind::EasyTier);
+            assert_eq!(config.vnt.is_some(), engine == EngineKind::Vnt);
+            assert_eq!(
+                config.active_network_secret(engine),
+                profile.remote.active_network_secret(engine)
+            );
+            assert!(!json.contains("overrides"));
+            if let Some(et) = config.easytier {
+                assert!(et.compress);
+            }
+        }
+    }
 }

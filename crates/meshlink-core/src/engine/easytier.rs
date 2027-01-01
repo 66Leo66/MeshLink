@@ -6,6 +6,7 @@ use crate::model::{
 use anyhow::{Context, bail};
 use async_trait::async_trait;
 use easytier::instance::factory::{NativeCoreInstance, create_native_instance};
+use easytier::proto::common::CompressionAlgoPb;
 use easytier_core::config::DhcpConfig;
 use easytier_core::config::toml::{ConfigLoader as _, PeerConfig, TomlConfig};
 use easytier_core::connectivity::manual::{ManualConnectorStatus, validate_manual_url};
@@ -204,8 +205,16 @@ impl EasyTierEngine {
         }
 
         let mut flags = toml.get_flags();
+        // EasyTier 数据面有独立的运行时，不使用 MeshLink 控制器的线程池。
+        flags.multi_thread = true;
+        flags.multi_thread_count = 2;
         flags.no_tun = no_tun;
         flags.enable_encryption = cfg.enable_encryption;
+        flags.set_data_compress_algo(if cfg.compress {
+            CompressionAlgoPb::Zstd
+        } else {
+            CompressionAlgoPb::None
+        });
         flags.enable_kcp_proxy = cfg.enable_kcp_proxy;
         flags.enable_quic_proxy = cfg.enable_quic_proxy;
         flags.enable_udp_fec = cfg.enable_fec;
@@ -675,6 +684,37 @@ mod tests {
             mtu: 1400,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn mesh_uses_a_multi_thread_runtime_with_or_without_tun() {
+        for no_tun in [false, true] {
+            let config = EasyTierEngine::build_toml_config(
+                &EasyTierProfileConfig::default(),
+                "player",
+                None,
+                no_tun,
+            )
+            .unwrap();
+            let flags = config.get_flags();
+            assert!(flags.multi_thread);
+            assert_eq!(flags.multi_thread_count, 2);
+        }
+    }
+
+    #[test]
+    fn compression_uses_built_in_zstd_by_default_and_can_be_disabled() {
+        assert!(easytier_core::packet::CompressorAlgo::ZstdDefault.is_available());
+        let mut cfg = EasyTierProfileConfig::default();
+        let algorithm = |cfg: &EasyTierProfileConfig| {
+            EasyTierEngine::build_toml_config(cfg, "player", None, false)
+                .unwrap()
+                .get_flags()
+                .data_compress_algo()
+        };
+        assert_eq!(algorithm(&cfg), CompressionAlgoPb::Zstd);
+        cfg.compress = false;
+        assert_eq!(algorithm(&cfg), CompressionAlgoPb::None);
     }
 
     #[test]

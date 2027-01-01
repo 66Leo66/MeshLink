@@ -166,12 +166,28 @@ fn sample_state(lang: Language) -> AppState {
 }
 
 fn click(ctx: &mut Context, label: &str) {
-    use cpui::accesskit::{Action, ActionRequest, TreeId};
+    click_in(ctx, None, label);
+}
+
+fn click_in(ctx: &mut Context, group: Option<&str>, label: &str) {
+    use cpui::accesskit::{Action, ActionRequest, Role, TreeId};
     let tree = ctx.accessibility();
+    let choices = group.map(|name| {
+        tree.nodes
+            .iter()
+            .find(|(_, n)| n.role() == Role::RadioGroup && n.label() == Some(name))
+            .unwrap_or_else(|| panic!("missing control: {name}"))
+            .1
+            .children()
+    });
     let (id, node) = tree
         .nodes
         .iter()
-        .find(|(_, n)| n.label() == Some(label) && n.supports_action(Action::Click))
+        .find(|(id, n)| {
+            choices.is_none_or(|ids| ids.contains(id))
+                && n.label() == Some(label)
+                && n.supports_action(Action::Click)
+        })
         .unwrap_or_else(|| panic!("missing action: {label}"));
     let bounds = node.bounds().unwrap();
     assert!(
@@ -340,6 +356,72 @@ fn historical_members_disappear_immediately_and_leave_no_action_targets() {
 }
 
 #[test]
+fn manual_network_editor_prefills_both_engines_and_discards_cancelled_changes() {
+    for lang in [Language::En, Language::ZhCn] {
+        let mut state = sample_state(lang);
+        let s = state.strings();
+        let profile = state.config.active_profile_mut().unwrap();
+        let id = profile.id.clone();
+        let et = profile.remote.easytier.as_mut().unwrap();
+        et.network_name = "friends".into();
+        et.network_secret = "et-secret".into();
+        et.peers = vec!["a.test:1234".into(), "b.test:1234".into()];
+        let vnt = profile.remote.vnt.as_mut().unwrap();
+        vnt.network_code = "squad".into();
+        vnt.password = "vnt-secret".into();
+        let original = profile.clone();
+        state.navigate(Page::Profiles);
+        state.profile_page = ProfilePage::Details(id.clone());
+        let mut app = MeshLinkApp::new_headless(state);
+        let mut ctx = Context::new(Theme::dark());
+        let mut target = Offscreen::new(840., 560., 1.).unwrap();
+        let edit = s.tr("编辑网络", "Edit network");
+        let export = s.tr("复制托管配置", "Copy hosted config");
+        let has = |ctx: &Context, label| {
+            ctx.accessibility()
+                .nodes
+                .iter()
+                .any(|(_, n)| n.label() == Some(label))
+        };
+        ctx.frame(&mut target, &mut app);
+        assert!(has(&ctx, export));
+        click(&mut ctx, edit);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.state.profile_page, ProfilePage::Edit(id.clone()));
+        assert_eq!(app.state.profile_form.manual_name, original.remote.name);
+        assert_eq!(app.state.profile_form.easytier.network, "friends");
+        assert_eq!(app.state.profile_form.easytier.secret, "et-secret");
+        assert_eq!(
+            app.state.profile_form.easytier.server,
+            "a.test:1234, b.test:1234"
+        );
+        app.state.profile_form.easytier.secret = "draft".into();
+        ctx.frame(&mut target, &mut app);
+        click(&mut ctx, "VNT");
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.state.profile_form.manual_engine, EngineKind::Vnt);
+        assert_eq!(app.state.profile_form.vnt.network, "squad");
+        assert_eq!(app.state.profile_form.vnt.secret, "vnt-secret");
+        assert!(has(&ctx, s.tr("保存修改", "Save changes")));
+        click(&mut ctx, s.tr("取消", "Cancel"));
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.state.profile_page, ProfilePage::Details(id));
+        assert_eq!(app.state.config.active_profile(), Some(&original));
+        assert!(app.state.profile_form.easytier.secret.is_empty());
+        assert!(app.state.profile_form.vnt.secret.is_empty());
+        app.state.config.active_profile_mut().unwrap().source =
+            meshlink_core::ProfileSource::Hosted {
+                url: "https://example.com/mesh.json".into(),
+                etag: None,
+                last_sha256: None,
+                last_synced_at: None,
+            };
+        ctx.frame(&mut target, &mut app);
+        assert!(!has(&ctx, edit) && !has(&ctx, export));
+    }
+}
+
+#[test]
 fn connection_tuning_is_local_and_visible_in_a_compact_window() {
     for lang in [Language::En, Language::ZhCn] {
         let mut state = sample_state(lang);
@@ -363,6 +445,68 @@ fn connection_tuning_is_local_and_visible_in_a_compact_window() {
 }
 
 #[test]
+fn compression_controls_follow_the_active_engine_and_only_change_local_settings() {
+    for lang in [Language::En, Language::ZhCn] {
+        for engine in [EngineKind::EasyTier, EngineKind::Vnt] {
+            let mut state = sample_state(lang);
+            let s = state.strings();
+            let (control, inherit) = match engine {
+                EngineKind::EasyTier => (
+                    s.tr("发送压缩 (zstd)", "Send compression (zstd)"),
+                    s.tr("跟随配置 (开启)", "Inherit (On)"),
+                ),
+                EngineKind::Vnt => (
+                    s.tr("发送压缩 (LZ4)", "Send compression (LZ4)"),
+                    s.tr("跟随配置 (关闭)", "Inherit (Off)"),
+                ),
+            };
+            let profile = state.config.active_profile_mut().unwrap();
+            profile.remote.vnt.as_mut().unwrap().compress = false;
+            profile.overrides.engine_override = Some(engine);
+            state.page = Page::Profiles;
+            state.profile_page = ProfilePage::Transport(profile.id.clone());
+            state.session = Some(meshlink_app::state::Session {
+                profile: profile.clone(),
+                rpc_port: state.config.preferences.rpc_port,
+                broadcast: state.config.preferences.lan_broadcast_forward,
+            });
+            let mut target = Offscreen::new(840., 560., 1.).unwrap();
+            let mut ctx = Context::new(Theme::dark());
+            let mut app = MeshLinkApp::new_headless(state);
+            ctx.frame(&mut target, &mut app);
+            for (choice, expected) in [
+                (s.tr("关闭", "Off"), Some(false)),
+                (s.tr("开启", "On"), Some(true)),
+                (inherit, None),
+            ] {
+                click_in(&mut ctx, Some(control), choice);
+                ctx.frame(&mut target, &mut app);
+                let saved = app.state.config.active_profile().unwrap();
+                let local = &saved.overrides.transport;
+                let (actual, inherited) = match engine {
+                    EngineKind::EasyTier => (local.easytier_compress, true),
+                    EngineKind::Vnt => (local.vnt_compress, false),
+                };
+                assert_eq!(actual, expected);
+                assert_eq!(
+                    saved.remote,
+                    app.state.session.as_ref().unwrap().profile.remote
+                );
+                let changed = expected.is_some_and(|on| on != inherited);
+                assert_eq!(app.state.needs_reconnect(), changed);
+                let reconnect = s.tr("立即重连", "Reconnect now");
+                assert_eq!(
+                    ctx.accessibility().nodes.iter().any(|(_, n)| {
+                        n.label() == Some(reconnect) && n.bounds().unwrap().height() >= 18.
+                    }),
+                    changed
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn compact_layout_keeps_actions_reachable_in_both_languages() {
     for lang in [Language::ZhCn, Language::En] {
         let mut target = Offscreen::new(840., 560., 1.).unwrap();
@@ -377,7 +521,7 @@ fn compact_layout_keeps_actions_reachable_in_both_languages() {
         ctx.frame(&mut target, &mut app);
         app.state.navigate(Page::Profiles);
         app.state.profile_page = ProfilePage::Create;
-        app.state.profile_form.manual_network = "friends".into();
+        app.state.profile_form.easytier.network = "friends".into();
         ctx.frame(&mut target, &mut app);
         click(&mut ctx, s.tr("保存网络", "Save network"));
         ctx.frame(&mut target, &mut app);
