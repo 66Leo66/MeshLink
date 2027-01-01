@@ -5,7 +5,7 @@
 **MeshLink** is a lightweight, single-executable Windows desktop mesh networking client designed for gaming with friends. Non-technical users receive one `.exe` file, paste an invite link or hosted config URL, and click **Connect**.
 
 Key design goals:
-1. **Single-file Windows distribution**: Embeds the UI framework (CPUI v0.5.0, CPU-rendered, no WebView/GPU), both mesh engines (**EasyTier v2.7.2** and **VNT v2.0.13**, one active at a time), pure-Rust **riperf3 v0.9.0** (native Winsock, no `cygwin1.dll`), `wintun.dll`, application icon, and UAC manifest (`requireAdministrator`).
+1. **Single-file Windows distribution**: Embeds the UI framework (CPUI v0.5.0, CPU-rendered, no WebView/GPU), both mesh engines (**EasyTier v2.7.2** and **VNT v2.0.13**, one active at a time), pure-Rust **riperf3 v0.8.0** (native Winsock, no `cygwin1.dll`), `wintun.dll`, application icon, and UAC manifest (`requireAdministrator`).
 2. **Dead-simple UX for friends**: One-click Connect/Disconnect, one-click Copy Virtual IP, pasteable `meshlink://` invite links, hosted HTTPS configuration so the organizer can tune settings centrally.
 3. **Full network visibility & control**: Live Nodes view (Peers & Servers), hop-by-hop forward route (`Direct P2P`, `Relayed via <peer>`, or `Server Relay`) and reverse route synced via peer RPC, plus client-side per-peer relay blacklisting enforced strictly in-process.
 4. **Integrated end-to-end quality testing**: Embedded `riperf3` bandwidth/jitter/loss tests requiring explicit acceptance by the remote MeshLink peer (or manual standalone `iperf3 -s` target).
@@ -28,7 +28,7 @@ Key design goals:
 
 **Upstream isolation**: `.deps/EasyTier` and `.deps/vnt` are NOT workspace members of the root `Cargo.toml`; they are consumed via relative path dependencies so each upstream crate resolves against its own workspace manifest.
 
-**License**: LGPL-3.0 (compatible with EasyTier v2.7.2 LGPL-3.0, VNT v2.0.13 Apache-2.0, CPUI v0.5.0 Apache-2.0, and `riperf3` v0.9.0 MIT/Apache-2.0).
+**License**: LGPL-3.0 (compatible with EasyTier v2.7.2 LGPL-3.0, VNT v2.0.13 Apache-2.0, CPUI v0.5.0 Apache-2.0, and `riperf3` v0.8.0 MIT/Apache-2.0).
 
 ---
 
