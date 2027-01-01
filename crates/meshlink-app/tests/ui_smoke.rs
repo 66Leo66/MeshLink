@@ -153,3 +153,27 @@ fn all_pages_and_incoming_dialog_render_offscreen_without_panicking() {
     ctx.frame(&mut target, &mut app);
     assert!(!target.snapshot().pixels.is_empty());
 }
+
+#[test]
+fn user_vnt_invite_profile_renders_without_panicking() {
+    use meshlink_core::InviteLink;
+
+    const USER_INVITE: &str = "meshlink://v1/eyJraW5kIjoiaW5saW5lIiwiY29uZmlnIjp7InNjaGVtYV92ZXJzaW9uIjoxLCJwcm9maWxlX2lkIjoiMzcwNjAwNjAtNjE1My00NjM0LWEzNDktZDY4OTRmZDIzM2QyIiwibmFtZSI6IlZOVC1HYW1lIiwiZGVzY3JpcHRpb24iOiIiLCJyZXZpc2lvbiI6MSwidXBkYXRlZF9hdCI6bnVsbCwiZW5naW5lIjoidm50IiwicG9sbF9pbnRlcnZhbF9zZWNzIjozMDAsInJwY19wb3J0IjoyNzQyMCwiZWFzeXRpZXIiOnsibmV0d29ya19uYW1lIjoibWVzaGxpbmstZ2FtaW5nIiwibmV0d29ya19zZWNyZXQiOiIiLCJwZWVycyI6W10sImRoY3AiOnRydWUsImlwdjRfY2lkciI6IjEwLjEyNi4xMjYuMC8yNCIsImxpc3RlbmVycyI6WyJ0Y3A6Ly8wLjAuMC4wOjExMDEwIiwidWRwOi8vMC4wLjAuMDoxMTAxMCJdLCJlbmFibGVfa2NwX3Byb3h5IjpmYWxzZSwiZW5hYmxlX3F1aWNfcHJveHkiOmZhbHNlLCJkaXNhYmxlX3AycCI6ZmFsc2UsImxhdGVuY3lfZmlyc3QiOnRydWUsImVuYWJsZV9lbmNyeXB0aW9uIjp0cnVlLCJtdHUiOjEzODB9LCJ2bnQiOnsibmV0d29ya19jb2RlIjoiMDVkOTVkMzMiLCJzZXJ2ZXJfYWRkcnMiOlsidm50Mi5ydXN0dm50LmNvbToyOTg3MiJdLCJwYXNzd29yZCI6IiIsImNlcnRfbW9kZSI6Imluc2VjdXJlIiwidWRwX3N0dW4iOltdLCJ0Y3Bfc3R1biI6W10sImNvbXByZXNzIjpmYWxzZSwiZmVjIjpmYWxzZSwibXR1IjoxMzgwfX19";
+
+    let InviteLink::Inline { config } = InviteLink::parse(USER_INVITE).unwrap() else {
+        panic!("expected inline invite link");
+    };
+    let mut cfg = AppConfig::default();
+    let id = cfg.upsert_profile(MeshProfile::new_manual(*config));
+    cfg.active_profile_id = Some(id);
+
+    let mut target = Offscreen::new(1060.0, 700.0, 1.0).expect("offscreen target");
+    let mut ctx = Context::new(Theme::dark());
+    let mut app = MeshLinkApp::new_headless(AppState::new(cfg));
+
+    for page in [Page::Home, Page::Nodes, Page::Profiles] {
+        app.state.page = page;
+        ctx.frame(&mut target, &mut app);
+    }
+    assert!(!target.snapshot().pixels.is_empty());
+}

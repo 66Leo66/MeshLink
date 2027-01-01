@@ -871,14 +871,35 @@ impl AppController {
             };
 
             {
+                use futures::FutureExt;
                 let mut guard = engine.lock().await;
-                if let Err(err) = guard.start(spec).await {
+                let start_res = std::panic::AssertUnwindSafe(guard.start(spec))
+                    .catch_unwind()
+                    .await;
+                let err_msg = match start_res {
+                    Ok(Ok(())) => None,
+                    Ok(Err(err)) => Some((err.to_string(), format!("Connect failed: {err:#}"))),
+                    Err(panic_payload) => {
+                        let detail = if let Some(s) = panic_payload.downcast_ref::<&str>() {
+                            (*s).to_string()
+                        } else if let Some(s) = panic_payload.downcast_ref::<String>() {
+                            s.clone()
+                        } else {
+                            "unexpected engine panic".to_string()
+                        };
+                        Some((
+                            format!("Engine panic: {detail}"),
+                            format!("Connect panicked: {detail}"),
+                        ))
+                    }
+                };
+                if let Some((short_msg, log_msg)) = err_msg {
                     emit(UiUpdate::ConnectionChanged(ConnectionState::Error {
-                        message: err.to_string(),
+                        message: short_msg.clone(),
                     }));
-                    emit(UiUpdate::Log(format!("Connect failed: {err:#}")));
+                    emit(UiUpdate::Log(log_msg));
                     emit(UiUpdate::Toast {
-                        message: format!("Connect failed: {err}"),
+                        message: format!("Connect failed: {short_msg}"),
                         is_error: true,
                     });
                     return;

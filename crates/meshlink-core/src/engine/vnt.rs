@@ -33,6 +33,17 @@ impl Default for VntEngine {
     }
 }
 
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 impl VntEngine {
     pub fn new() -> Self {
         Self {
@@ -54,8 +65,9 @@ impl VntEngine {
     ) -> anyhow::Result<Box<Config>> {
         let mut vnt_cfg = Config::default();
         vnt_cfg.network_code = cfg.network_code.clone();
-        vnt_cfg.device_id = format!("meshlink-{hostname}");
-        vnt_cfg.device_name = hostname.to_string();
+        let raw_device_id = format!("meshlink-{hostname}");
+        vnt_cfg.device_id = truncate_utf8(&raw_device_id, 64).to_string();
+        vnt_cfg.device_name = truncate_utf8(hostname, 128).to_string();
         vnt_cfg.device_mode = if no_tun {
             DeviceMode::No
         } else {
@@ -97,6 +109,11 @@ impl MeshEngine for VntEngine {
     }
 
     async fn start(&mut self, spec: EngineStartSpec) -> anyhow::Result<()> {
+        // Ensure a process-level rustls CryptoProvider is installed before vnt-core
+        // builds TLS/QUIC configs (both `ring` and `aws-lc-rs` features are active).
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
         let cfg = spec
             .vnt
             .as_ref()
@@ -113,10 +130,22 @@ impl MeshEngine for VntEngine {
             .await
             .context("failed to create VNT network instance")?;
         if !spec.no_tun {
-            manager
-                .start_device()
-                .await
-                .context("failed to start VNT virtual TUN adapter")?;
+            let start_res = tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                manager.start_device(),
+            )
+            .await;
+            match start_res {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    manager.stop().await;
+                    return Err(err).context("failed to start VNT virtual TUN adapter");
+                }
+                Err(_) => {
+                    manager.stop().await;
+                    bail!("timed out waiting for VNT server registration / TUN adapter startup");
+                }
+            }
         }
         let api = manager.vnt_api();
         self.api = Some(api);

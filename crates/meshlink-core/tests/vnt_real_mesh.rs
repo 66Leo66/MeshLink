@@ -100,3 +100,40 @@ fn vnt_route_table_enforces_client_side_relay_blacklist_while_preserving_direct(
     assert!(table.get_route_by_id(&relay_b).unwrap().is_direct());
     assert!(table.get_route_by_id(&relay_d).unwrap().is_direct());
 }
+
+#[tokio::test]
+async fn vnt_engine_starts_and_stops_with_real_invite_profile() {
+    use meshlink_core::engine::{EngineStartSpec, MeshEngine};
+    use meshlink_core::{EngineKind, InviteLink};
+    use std::collections::BTreeSet;
+
+    const USER_INVITE: &str = "meshlink://v1/eyJraW5kIjoiaW5saW5lIiwiY29uZmlnIjp7InNjaGVtYV92ZXJzaW9uIjoxLCJwcm9maWxlX2lkIjoiMzcwNjAwNjAtNjE1My00NjM0LWEzNDktZDY4OTRmZDIzM2QyIiwibmFtZSI6IlZOVC1HYW1lIiwiZGVzY3JpcHRpb24iOiIiLCJyZXZpc2lvbiI6MSwidXBkYXRlZF9hdCI6bnVsbCwiZW5naW5lIjoidm50IiwicG9sbF9pbnRlcnZhbF9zZWNzIjozMDAsInJwY19wb3J0IjoyNzQyMCwiZWFzeXRpZXIiOnsibmV0d29ya19uYW1lIjoibWVzaGxpbmstZ2FtaW5nIiwibmV0d29ya19zZWNyZXQiOiIiLCJwZWVycyI6W10sImRoY3AiOnRydWUsImlwdjRfY2lkciI6IjEwLjEyNi4xMjYuMC8yNCIsImxpc3RlbmVycyI6WyJ0Y3A6Ly8wLjAuMC4wOjExMDEwIiwidWRwOi8vMC4wLjAuMDoxMTAxMCJdLCJlbmFibGVfa2NwX3Byb3h5IjpmYWxzZSwiZW5hYmxlX3F1aWNfcHJveHkiOmZhbHNlLCJkaXNhYmxlX3AycCI6ZmFsc2UsImxhdGVuY3lfZmlyc3QiOnRydWUsImVuYWJsZV9lbmNyeXB0aW9uIjp0cnVlLCJtdHUiOjEzODB9LCJ2bnQiOnsibmV0d29ya19jb2RlIjoiMDVkOTVkMzMiLCJzZXJ2ZXJfYWRkcnMiOlsidm50Mi5ydXN0dm50LmNvbToyOTg3MiJdLCJwYXNzd29yZCI6IiIsImNlcnRfbW9kZSI6Imluc2VjdXJlIiwidWRwX3N0dW4iOltdLCJ0Y3Bfc3R1biI6W10sImNvbXByZXNzIjpmYWxzZSwiZmVjIjpmYWxzZSwibXR1IjoxMzgwfX19";
+
+    let InviteLink::Inline { config } = InviteLink::parse(USER_INVITE).unwrap() else {
+        panic!("expected inline invite link");
+    };
+    let mut vnt_cfg = config.vnt.clone().expect("vnt config present");
+    assert_eq!(vnt_cfg.network_code, "05d95d33");
+    // Point to localhost so the test stays completely offline/deterministic.
+    vnt_cfg.server_addrs = vec!["127.0.0.1:29872".to_string()];
+
+    let mut engine = VntEngine::new();
+    let spec = EngineStartSpec {
+        engine: EngineKind::Vnt,
+        hostname: "player-one-with-a-very-long-display-name-0123456789abcdefghijklmnopqrstuvwxyz".to_string(),
+        static_ipv4: None,
+        no_tun: true,
+        easytier: config.easytier,
+        vnt: Some(vnt_cfg),
+        disallowed_relays: BTreeSet::new(),
+    };
+
+    engine.start(spec).await.expect("VNT engine should start without panicking");
+    let snap = engine.snapshot().await.expect("snapshot should succeed");
+    assert_eq!(snap.engine, EngineKind::Vnt);
+    engine
+        .set_disallowed_relays(BTreeSet::from(["10.26.0.2".to_string()]))
+        .await
+        .expect("relay blacklist update should succeed");
+    engine.stop().await.expect("VNT engine should stop cleanly");
+}
