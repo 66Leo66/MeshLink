@@ -1,36 +1,37 @@
 use crate::controller::UiCommand;
+use crate::i18n::Strings;
 use crate::state::{AppState, NodesTab, Page, format_bytes, format_latency, format_loss};
 use crate::theme::{latency_color, route_color};
-use crate::ui::rgb;
+use crate::ui::{charts, rgb};
 use cpui::{IconName, Sizing, TableColumn, Ui};
 use meshlink_core::{NodeInfo, RoutePath};
 
 pub fn render(ui: &mut Ui<'_>, state: &mut AppState, cmds: &mut Vec<UiCommand>) {
+    let s = state.strings();
     ui.row().w_fill().items_center().children(|ui| {
         ui.column().gap(2).children(|ui| {
-            ui.title("Nodes");
-            ui.text("Inspect peers, servers, hop-by-hop routes, and relay controls.")
-                .muted();
+            ui.title(s.nav_nodes);
+            ui.text(s.nodes_subtitle).muted();
         });
         ui.spacer();
         ui.segmented(&mut state.nodes_tab).children(|seg| {
-            seg.item(NodesTab::Peers, "Peers")
+            seg.item(NodesTab::Peers, s.tab_peers)
                 .badge(state.snapshot.nodes.len());
-            seg.item(NodesTab::Servers, "Servers")
+            seg.item(NodesTab::Servers, s.tab_servers)
                 .badge(state.snapshot.servers.len());
         });
     });
 
     match state.nodes_tab {
-        NodesTab::Peers => render_peers(ui, state, cmds),
-        NodesTab::Servers => render_servers(ui, state),
+        NodesTab::Peers => render_peers(ui, state, s, cmds),
+        NodesTab::Servers => render_servers(ui, state, s),
     }
 }
 
-fn render_peers(ui: &mut Ui<'_>, state: &mut AppState, cmds: &mut Vec<UiCommand>) {
+fn render_peers(ui: &mut Ui<'_>, state: &mut AppState, s: &Strings, cmds: &mut Vec<UiCommand>) {
     ui.row().w_fill().gap(10).children(|ui| {
         ui.text_input(&mut state.node_filter)
-            .placeholder("Filter peers by name, IP, or ID…");
+            .placeholder(s.filter_peers_placeholder);
     });
 
     let rows: Vec<NodeInfo> = state.filtered_nodes().into_iter().cloned().collect();
@@ -40,30 +41,32 @@ fn render_peers(ui: &mut Ui<'_>, state: &mut AppState, cmds: &mut Vec<UiCommand>
         .and_then(|id| rows.iter().position(|n| n.id == id));
 
     let columns = [
-        TableColumn::new("Node").w(Sizing::Fixed(160.0)),
-        TableColumn::new("Virtual IP").w(Sizing::Fixed(125.0)),
-        TableColumn::new("Route").w_fill(),
-        TableColumn::new("Latency").w(Sizing::Fixed(82.0)),
-        TableColumn::new("Loss").w(Sizing::Fixed(68.0)),
-        TableColumn::new("TX / RX").w(Sizing::Fixed(145.0)),
+        TableColumn::new(s.col_node).w(Sizing::Fixed(160.0)),
+        TableColumn::new(s.col_virtual_ip).w(Sizing::Fixed(125.0)),
+        TableColumn::new(s.col_route).w_fill(),
+        TableColumn::new(s.col_latency).w(Sizing::Fixed(82.0)),
+        TableColumn::new(s.col_loss).w(Sizing::Fixed(68.0)),
+        TableColumn::new(s.col_tx_rx).w(Sizing::Fixed(145.0)),
     ];
 
     ui.card().w_fill().p(0).children(|ui| {
         ui.table(&columns, rows.len())
             .striped()
-            .h(280)
-            .empty("Connect to a network to see peers here.")
+            .h(260)
+            .empty(s.empty_peers)
             .selected(&mut selected_idx)
             .show(|row, i| {
                 let node = &rows[i];
                 row.cell(|ui| {
                     ui.row().gap(6).items_center().children(|ui| {
-                        ui.text(node.display_name()).font_weight(cpui::FontWeight::BOLD).truncate();
+                        ui.text(node.display_name())
+                            .font_weight(cpui::FontWeight::BOLD)
+                            .truncate();
                         if node.is_self {
-                            ui.badge("You").primary();
+                            ui.badge(s.badge_you).primary();
                         }
                         if node.disallowed_as_relay {
-                            ui.badge("No Relay").warning();
+                            ui.badge(s.badge_no_relay).warning();
                         }
                     });
                 });
@@ -75,7 +78,7 @@ fn render_peers(ui: &mut Ui<'_>, state: &mut AppState, cmds: &mut Vec<UiCommand>
                 .mono();
                 row.cell(|ui| {
                     let color = route_color(&node.route);
-                    ui.text(node.route.short_label())
+                    ui.text(s.route_short_label(&node.route))
                         .text_sm()
                         .text_color(rgb(color))
                         .truncate();
@@ -98,7 +101,7 @@ fn render_peers(ui: &mut Ui<'_>, state: &mut AppState, cmds: &mut Vec<UiCommand>
     state.selected_node_id = selected_idx.and_then(|i| rows.get(i).map(|n| n.id.clone()));
 
     if let Some(node) = state.selected_node().cloned() {
-        render_node_detail(ui, state, &node, cmds);
+        render_node_detail(ui, state, &node, s, cmds);
     }
 }
 
@@ -106,6 +109,7 @@ fn render_node_detail(
     ui: &mut Ui<'_>,
     state: &mut AppState,
     node: &NodeInfo,
+    s: &Strings,
     cmds: &mut Vec<UiCommand>,
 ) {
     ui.card().w_fill().p(20).gap(16).children(|ui| {
@@ -114,18 +118,15 @@ fn render_node_detail(
                 ui.row().gap(8).items_center().children(|ui| {
                     ui.heading(node.display_name());
                     if node.is_self {
-                        ui.badge("This Device").primary();
+                        ui.badge(s.badge_this_device).primary();
                     }
                     if let Some(ver) = &node.meshlink_version {
                         ui.badge(format!("MeshLink v{ver}")).success();
                     }
                 });
-                ui.text(format!(
-                    "ID: {}  ·  NAT: {}  ·  Engine: {}",
-                    node.id, node.nat_type, node.engine_version
-                ))
-                .text_sm()
-                .muted();
+                ui.text(s.node_meta_line(&node.id, &node.nat_type, &node.engine_version))
+                    .text_sm()
+                    .muted();
             });
             ui.spacer();
             if let Some(ip) = node.virtual_ip {
@@ -133,25 +134,36 @@ fn render_node_detail(
             }
         });
 
+        // Compact per-peer live graphs for non-self peers.
+        if !node.is_self
+            && let Some(hist) = state.peer_history.get(&node.id)
+            && !hist.is_empty()
+        {
+            ui.row().w_fill().gap(12).children(|ui| {
+                charts::render_traffic_card(ui, s.chart_traffic, hist, true, s);
+                charts::render_quality_card(ui, s.chart_ping_loss, hist, true, s);
+            });
+        }
+
         ui.separator();
 
         // Forward route hop-by-hop visualization
         ui.column().gap(8).children(|ui| {
-            ui.text("Forward Route (You → Peer)").text_sm().font_weight(cpui::FontWeight::BOLD);
-            render_hop_chain(ui, "You", node.display_name(), &node.route);
+            ui.text(s.detail_forward_route)
+                .text_sm()
+                .font_weight(cpui::FontWeight::BOLD);
+            render_hop_chain(ui, s.detail_you_node, node.display_name(), &node.route, s);
         });
 
         // Reverse route synced via MeshLink RPC
         ui.column().gap(8).children(|ui| {
-            ui.text("Reverse Route (Peer → You, via RPC)")
+            ui.text(s.detail_reverse_route)
                 .text_sm()
                 .font_weight(cpui::FontWeight::BOLD);
             if let Some(rev) = &node.reverse_route {
-                render_hop_chain(ui, node.display_name(), "You", rev);
+                render_hop_chain(ui, node.display_name(), s.detail_you_node, rev, s);
             } else {
-                ui.text("Not yet reported by peer RPC.")
-                    .text_sm()
-                    .muted();
+                ui.text(s.detail_no_reverse_route).text_sm().muted();
             }
         });
 
@@ -160,7 +172,7 @@ fn render_node_detail(
 
             let mut disallowed = node.disallowed_as_relay;
             if ui
-                .switch(&mut disallowed, "Disallow this peer as relay")
+                .switch(&mut disallowed, s.detail_disallow_relay)
                 .label_left()
                 .w_fill()
                 .changed()
@@ -170,17 +182,13 @@ fn render_node_detail(
                     disallowed,
                 });
             }
-            ui.text(
-                "Blocks transit traffic from routing through this peer while keeping direct P2P communication open.",
-            )
-            .text_sm()
-            .muted();
+            ui.text(s.detail_disallow_relay_desc).text_sm().muted();
 
             ui.row().gap(10).children(|ui| {
                 if let Some(ip) = node.virtual_ip {
                     let pinging = state.ping_in_flight.as_deref() == Some(node.id.as_str());
                     if ui
-                        .button("Ping / Jitter Probe")
+                        .button(s.btn_ping_probe)
                         .outline()
                         .icon(IconName::Wifi)
                         .loading(pinging)
@@ -193,7 +201,7 @@ fn render_node_detail(
                         });
                     }
                     if ui
-                        .button("Run Speed Test (iperf3)")
+                        .button(s.btn_run_speedtest)
                         .primary()
                         .icon(IconName::Zap)
                         .clicked()
@@ -208,30 +216,32 @@ fn render_node_detail(
     });
 }
 
-fn render_hop_chain(ui: &mut Ui<'_>, from: &str, to: &str, route: &RoutePath) {
+fn render_hop_chain(ui: &mut Ui<'_>, from: &str, to: &str, route: &RoutePath, s: &Strings) {
     ui.flow().gap(8).items_center().children(|ui| {
         ui.badge(from).primary();
         match route {
             RoutePath::Direct => {
                 ui.icon(IconName::ArrowRight).size(14);
-                ui.badge("Direct P2P").success();
+                ui.badge(s.route_direct).success();
                 ui.icon(IconName::ArrowRight).size(14);
             }
             RoutePath::Relayed { hops } => {
                 for hop in hops {
                     ui.icon(IconName::ArrowRight).size(14);
-                    ui.badge(format!("Relay: {}", hop.label)).warning();
+                    ui.badge(format!("{} {}", s.route_relay_prefix, hop.label))
+                        .warning();
                 }
                 ui.icon(IconName::ArrowRight).size(14);
             }
             RoutePath::ServerRelayed { server } => {
                 ui.icon(IconName::ArrowRight).size(14);
-                ui.badge(format!("Server: {server}")).tone(cpui::Tone::Accent);
+                ui.badge(format!("{} {server}", s.route_server_prefix))
+                    .tone(cpui::Tone::Accent);
                 ui.icon(IconName::ArrowRight).size(14);
             }
             RoutePath::Unknown => {
                 ui.icon(IconName::ArrowRight).size(14);
-                ui.badge("Unknown");
+                ui.badge(s.route_unknown);
                 ui.icon(IconName::ArrowRight).size(14);
             }
         }
@@ -239,34 +249,34 @@ fn render_hop_chain(ui: &mut Ui<'_>, from: &str, to: &str, route: &RoutePath) {
     });
 }
 
-fn render_servers(ui: &mut Ui<'_>, state: &AppState) {
+fn render_servers(ui: &mut Ui<'_>, state: &AppState, s: &Strings) {
     let columns = [
-        TableColumn::new("Server / Relay").w_fill(),
-        TableColumn::new("Status").w(Sizing::Fixed(110.0)),
-        TableColumn::new("Latency").w(Sizing::Fixed(90.0)),
-        TableColumn::new("Version").w(Sizing::Fixed(95.0)),
+        TableColumn::new(s.col_server_relay).w_fill(),
+        TableColumn::new(s.col_status).w(Sizing::Fixed(110.0)),
+        TableColumn::new(s.col_latency).w(Sizing::Fixed(90.0)),
+        TableColumn::new(s.col_version).w(Sizing::Fixed(95.0)),
     ];
 
     ui.card().w_fill().p(0).children(|ui| {
         ui.table(&columns, state.snapshot.servers.len())
             .striped()
             .h(320)
-            .empty("No servers configured for this profile.")
+            .empty(s.empty_servers)
             .show(|row, i| {
-                let s = &state.snapshot.servers[i];
-                row.text(&s.address).mono();
+                let srv = &state.snapshot.servers[i];
+                row.text(&srv.address).mono();
                 row.cell(|ui| {
-                    if s.connected {
-                        ui.badge("Connected").success();
+                    if srv.connected {
+                        ui.badge(s.status_connected).success();
                     } else {
-                        ui.badge("Idle");
+                        ui.badge(s.badge_idle);
                     }
                 });
                 row.cell(|ui| {
-                    ui.text(format_latency(s.latency_ms))
-                        .text_color(rgb(latency_color(s.latency_ms)));
+                    ui.text(format_latency(srv.latency_ms))
+                        .text_color(rgb(latency_color(srv.latency_ms)));
                 });
-                row.text(&s.version).muted();
+                row.text(&srv.version).muted();
             });
     });
 }

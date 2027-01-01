@@ -4,23 +4,23 @@ use cpui::{IconName, Tone, Ui};
 use meshlink_core::{EngineKind, HostedSyncStatus, InviteLink, ProfileSource};
 
 pub fn render(ui: &mut Ui<'_>, state: &mut AppState, cmds: &mut Vec<UiCommand>) {
+    let s = state.strings();
     ui.row().w_fill().items_center().children(|ui| {
         ui.column().gap(2).children(|ui| {
-            ui.title("Networks");
-            ui.text("Switch meshes, import hosted configs, or generate invite links for friends.")
-                .muted();
+            ui.title(s.nav_profiles);
+            ui.text(s.profiles_subtitle).muted();
         });
     });
 
     // Import invite link or hosted URL
     ui.card().w_fill().p(20).gap(12).children(|ui| {
-        ui.heading("Import Invite Link or Hosted Config URL");
+        ui.heading(s.import_card_title);
         ui.row().w_fill().gap(10).children(|ui| {
             ui.text_input(&mut state.profile_form.invite_input)
-                .placeholder("meshlink://v1/... or https://gist.githubusercontent.com/.../meshlink.toml");
+                .placeholder(s.import_placeholder);
             let empty = state.profile_form.invite_input.trim().is_empty();
             if ui
-                .button("Import")
+                .button(s.btn_import)
                 .primary()
                 .icon(IconName::Plus)
                 .loading(state.sync_in_flight)
@@ -36,40 +36,38 @@ pub fn render(ui: &mut Ui<'_>, state: &mut AppState, cmds: &mut Vec<UiCommand>) 
     // Saved profiles
     ui.card().w_fill().p(20).gap(12).children(|ui| {
         ui.row().w_fill().items_center().children(|ui| {
-            ui.heading("Saved Networks");
+            ui.heading(s.saved_networks_title);
             ui.spacer();
             if state
                 .config
                 .active_profile()
                 .and_then(|p| p.hosted_url())
                 .is_some()
-            {
-                if ui
-                    .button("Check Hosted Updates")
+                && ui
+                    .button(s.btn_check_updates)
                     .outline()
                     .small()
                     .icon(IconName::Refresh)
                     .loading(state.sync_in_flight)
                     .clicked()
-                {
-                    cmds.push(UiCommand::CheckHostedUpdate);
-                }
+            {
+                cmds.push(UiCommand::CheckHostedUpdate);
             }
         });
 
         if let HostedSyncStatus::UpdateAvailable { revision } = &state.hosted_status {
             ui.row().w_fill().items_center().gap(10).children(|ui| {
-                ui.badge(format!("Update available (rev {revision})"))
+                ui.badge(s.update_available_badge(*revision))
                     .tone(Tone::Warning);
-                if ui.button("Apply Update").primary().small().clicked() {
+                if ui.button(s.btn_apply_update).primary().small().clicked() {
                     cmds.push(UiCommand::ApplyPendingUpdate);
                 }
             });
         }
 
         if state.config.profiles.is_empty() {
-            ui.empty("No networks yet")
-                .description("Paste an invite link above or create a manual profile below.")
+            ui.empty(s.empty_networks_title)
+                .description(s.empty_networks_desc)
                 .icon(IconName::Globe);
         } else {
             let active_id = state.config.active_profile_id.clone();
@@ -87,7 +85,9 @@ pub fn render(ui: &mut Ui<'_>, state: &mut AppState, cmds: &mut Vec<UiCommand>) 
                     )
                     .encode()
                     .ok(),
-                    ProfileSource::Manual => InviteLink::inline(profile.remote.clone()).encode().ok(),
+                    ProfileSource::Manual => {
+                        InviteLink::inline(profile.remote.clone()).encode().ok()
+                    }
                 };
 
                 ui.key(&profile.id, |ui| {
@@ -97,20 +97,19 @@ pub fn render(ui: &mut Ui<'_>, state: &mut AppState, cmds: &mut Vec<UiCommand>) 
                                 ui.row().gap(8).items_center().children(|ui| {
                                     ui.heading(&profile.remote.name);
                                     if is_active {
-                                        ui.badge("Active").success();
+                                        ui.badge(s.badge_active).success();
                                     }
                                     ui.badge(engine.display_name()).primary();
                                     if profile.hosted_url().is_some() {
-                                        ui.badge(format!("Hosted rev {}", profile.remote.revision));
+                                        ui.badge(s.hosted_rev_badge(profile.remote.revision));
                                     }
                                 });
                                 if let Some(url) = profile.hosted_url() {
                                     ui.text(url).text_sm().muted().truncate();
                                 }
                                 if !profile.overrides.disallowed_relays.is_empty() {
-                                    ui.text(format!(
-                                        "{} local relay override(s) preserved",
-                                        profile.overrides.disallowed_relays.len()
+                                    ui.text(s.relay_overrides_label(
+                                        profile.overrides.disallowed_relays.len(),
                                     ))
                                     .text_sm()
                                     .muted();
@@ -120,11 +119,11 @@ pub fn render(ui: &mut Ui<'_>, state: &mut AppState, cmds: &mut Vec<UiCommand>) 
                             if let Some(code) = &invite_encoded {
                                 ui.copy_button(code).small();
                             }
-                            if !is_active && ui.button("Use").outline().small().clicked() {
+                            if !is_active && ui.button(s.btn_use).outline().small().clicked() {
                                 cmds.push(UiCommand::SelectProfile(profile.id.clone()));
                             }
                             if ui
-                                .button("Remove")
+                                .button(s.btn_remove)
                                 .ghost()
                                 .small()
                                 .icon(IconName::Trash)
@@ -141,14 +140,14 @@ pub fn render(ui: &mut Ui<'_>, state: &mut AppState, cmds: &mut Vec<UiCommand>) 
 
     // Manual profile creator
     ui.card().w_fill().p(20).gap(12).children(|ui| {
-        ui.heading("Create Manual Profile");
+        ui.heading(s.manual_card_title);
         ui.row().w_fill().gap(12).children(|ui| {
-            ui.field("Display Name").children(|ui| {
+            ui.field(s.field_display_name).children(|ui| {
                 ui.text_input(&mut state.profile_form.manual_name)
-                    .placeholder("Friday Squad LAN")
+                    .placeholder(s.placeholder_display_name)
                     .response()
             });
-            ui.field("Engine").children(|ui| {
+            ui.field(s.field_engine).children(|ui| {
                 let engines = [
                     (EngineKind::EasyTier, "EasyTier v2.7.2"),
                     (EngineKind::Vnt, "VNT v2.0.13"),
@@ -158,32 +157,31 @@ pub fn render(ui: &mut Ui<'_>, state: &mut AppState, cmds: &mut Vec<UiCommand>) 
             });
         });
         ui.row().w_fill().gap(12).children(|ui| {
-            ui.field("Network Name / Code").children(|ui| {
+            ui.field(s.field_network_code).children(|ui| {
                 ui.text_input(&mut state.profile_form.manual_network)
-                    .placeholder("my-gaming-mesh")
+                    .placeholder(s.placeholder_network_code)
                     .response()
             });
-            ui.field("Shared Secret / Password").children(|ui| {
+            ui.field(s.field_secret).children(|ui| {
                 ui.text_input(&mut state.profile_form.manual_secret)
-                    .placeholder("optional-secret")
+                    .placeholder(s.placeholder_secret)
                     .response()
             });
         });
-        ui.field("Relay / Server Address(es) (comma separated)")
-            .children(|ui| {
-                let ph = match state.profile_form.manual_engine {
-                    EngineKind::EasyTier => "tcp://relay.example.com:11010",
-                    EngineKind::Vnt => "vnt2.rustvnt.com:29872",
-                };
-                ui.text_input(&mut state.profile_form.manual_server)
-                    .placeholder(ph)
-                    .mono()
-                    .response()
-            });
+        ui.field(s.field_server_addrs).children(|ui| {
+            let ph = match state.profile_form.manual_engine {
+                EngineKind::EasyTier => "tcp://relay.example.com:11010",
+                EngineKind::Vnt => "vnt2.rustvnt.com:29872",
+            };
+            ui.text_input(&mut state.profile_form.manual_server)
+                .placeholder(ph)
+                .mono()
+                .response()
+        });
         ui.row().w_fill().children(|ui| {
             ui.spacer();
             if ui
-                .button("Create Profile")
+                .button(s.btn_create_profile)
                 .primary()
                 .icon(IconName::Plus)
                 .disabled(state.profile_form.manual_network.trim().is_empty())

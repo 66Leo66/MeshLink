@@ -1,16 +1,15 @@
 use crate::controller::UiCommand;
 use crate::state::{AppState, format_latency, format_loss};
-use crate::theme::ACCENT_CYAN;
-use crate::ui::rgb;
+use crate::ui::charts;
 use cpui::{IconName, Sizing, TableColumn, Ui};
-use meshlink_core::{SpeedtestDirection, SpeedtestProtocol, SpeedtestSample};
+use meshlink_core::{SpeedtestDirection, SpeedtestProtocol};
 
 pub fn render(ui: &mut Ui<'_>, state: &mut AppState, cmds: &mut Vec<UiCommand>) {
+    let s = state.strings();
     ui.row().w_fill().items_center().children(|ui| {
         ui.column().gap(2).children(|ui| {
-            ui.title("Speed Test");
-            ui.text("End-to-end iperf3 quality test (pure Rust riperf3, requires peer approval).")
-                .muted();
+            ui.title(s.nav_speedtest);
+            ui.text(s.speedtest_subtitle).muted();
         });
         ui.spacer();
         ui.badge(&state.speedtest.status_text);
@@ -18,18 +17,17 @@ pub fn render(ui: &mut Ui<'_>, state: &mut AppState, cmds: &mut Vec<UiCommand>) 
 
     // Test configuration card
     ui.card().w_fill().p(20).gap(14).children(|ui| {
-        ui.switch(&mut state.speedtest.use_manual, "Test standalone iperf3 -s address")
+        ui.switch(&mut state.speedtest.use_manual, s.speedtest_manual_switch)
             .label_left()
             .w_fill();
 
         if state.speedtest.use_manual {
-            ui.field("Server (host:port)")
-                .children(|ui| {
-                    ui.text_input(&mut state.speedtest.manual_addr)
-                        .placeholder("127.0.0.1:5201")
-                        .mono()
-                        .response()
-                });
+            ui.field(s.speedtest_server_label).children(|ui| {
+                ui.text_input(&mut state.speedtest.manual_addr)
+                    .placeholder("127.0.0.1:5201")
+                    .mono()
+                    .response()
+            });
         } else {
             let peer_options: Vec<(String, String)> = state
                 .snapshot
@@ -48,15 +46,15 @@ pub fn render(ui: &mut Ui<'_>, state: &mut AppState, cmds: &mut Vec<UiCommand>) 
                 state.speedtest.target_peer_ip = first_ip.clone();
             }
 
-            ui.field("Target Peer").children(|ui| {
+            ui.field(s.speedtest_target_peer).children(|ui| {
                 ui.select(&mut state.speedtest.target_peer_ip, &peer_options)
-                    .placeholder("No online peers available")
+                    .placeholder(s.speedtest_no_peers)
                     .response()
             });
         }
 
         ui.row().w_fill().gap(16).items_end().children(|ui| {
-            ui.field("Protocol").children(|ui| {
+            ui.field(s.speedtest_protocol).children(|ui| {
                 let mut proto = state.speedtest.protocol;
                 let resp = ui.segmented(&mut proto).children(|seg| {
                     seg.item(SpeedtestProtocol::Tcp, "TCP");
@@ -66,26 +64,26 @@ pub fn render(ui: &mut Ui<'_>, state: &mut AppState, cmds: &mut Vec<UiCommand>) 
                 let _ = resp;
                 ui.text("").text_sm().response()
             });
-            ui.field("Direction").children(|ui| {
+            ui.field(s.speedtest_direction).children(|ui| {
                 let opts = [
-                    (SpeedtestDirection::Upload, "Upload"),
-                    (SpeedtestDirection::Download, "Download"),
-                    (SpeedtestDirection::Bidir, "Bidirectional"),
+                    (SpeedtestDirection::Upload, s.dir_upload),
+                    (SpeedtestDirection::Download, s.dir_download),
+                    (SpeedtestDirection::Bidir, s.dir_bidir),
                 ];
                 ui.select(&mut state.speedtest.direction, &opts).response()
             });
-            ui.field("Duration (s)").children(|ui| {
+            ui.field(s.speedtest_duration).children(|ui| {
                 ui.number_input(&mut state.speedtest.duration_secs, 1..=60)
                     .w(110)
                     .response()
             });
-            ui.field("Streams").children(|ui| {
+            ui.field(s.speedtest_streams).children(|ui| {
                 ui.number_input(&mut state.speedtest.parallel_streams, 1..=8)
                     .w(100)
                     .response()
             });
             if state.speedtest.protocol == SpeedtestProtocol::Udp {
-                ui.field("Target Mbps").children(|ui| {
+                ui.field(s.speedtest_target_mbps).children(|ui| {
                     ui.number_input(&mut state.speedtest.udp_mbps, 1..=1000)
                         .w(120)
                         .response()
@@ -103,9 +101,9 @@ pub fn render(ui: &mut Ui<'_>, state: &mut AppState, cmds: &mut Vec<UiCommand>) 
                 };
             if ui
                 .button(if state.speedtest.running {
-                    "Running…"
+                    s.btn_running
                 } else {
-                    "Start Speed Test"
+                    s.btn_start_speedtest
                 })
                 .primary()
                 .icon(IconName::Play)
@@ -145,22 +143,22 @@ pub fn render(ui: &mut Ui<'_>, state: &mut AppState, cmds: &mut Vec<UiCommand>) 
         });
     });
 
-    // Live / latest throughput sparkline & summary
+    // Latest summary cards
     if let Some(res) = &state.speedtest.latest_result {
         ui.row().w_fill().gap(14).children(|ui| {
             ui.card().w_fill().p(16).children(|ui| {
-                ui.statistic("Send", format!("{:.1}", res.send_mbps))
+                ui.statistic(s.stat_send, format!("{:.1}", res.send_mbps))
                     .unit("Mbps");
             });
             ui.card().w_fill().p(16).children(|ui| {
-                ui.statistic("Receive", format!("{:.1}", res.recv_mbps))
+                ui.statistic(s.stat_receive, format!("{:.1}", res.recv_mbps))
                     .unit("Mbps");
             });
             ui.card().w_fill().p(16).children(|ui| {
-                ui.statistic("Jitter", format_latency(res.jitter_ms));
+                ui.statistic(s.stat_jitter, format_latency(res.jitter_ms));
             });
             ui.card().w_fill().p(16).children(|ui| {
-                ui.statistic("Loss", format_loss(res.packet_loss_pct));
+                ui.statistic(s.stat_loss, format_loss(res.packet_loss_pct));
             });
         });
     }
@@ -168,28 +166,30 @@ pub fn render(ui: &mut Ui<'_>, state: &mut AppState, cmds: &mut Vec<UiCommand>) 
     if !state.speedtest.samples.is_empty() {
         let samples = state.speedtest.samples.clone();
         ui.card().w_fill().p(16).gap(8).children(|ui| {
-            ui.text("Throughput Over Time (Mbps)").text_sm().font_weight(cpui::FontWeight::BOLD);
-            render_sparkline(ui, &samples);
+            ui.text(s.chart_throughput_title)
+                .text_sm()
+                .font_weight(cpui::FontWeight::BOLD);
+            charts::render_throughput_area(ui, &samples);
         });
     }
 
     // History table
     let columns = [
-        TableColumn::new("Target").w_fill(),
-        TableColumn::new("Mode").w(Sizing::Fixed(125.0)),
-        TableColumn::new("Send").w(Sizing::Fixed(105.0)),
-        TableColumn::new("Recv").w(Sizing::Fixed(105.0)),
-        TableColumn::new("Jitter / Loss").w(Sizing::Fixed(130.0)),
+        TableColumn::new(s.col_target).w_fill(),
+        TableColumn::new(s.col_mode).w(Sizing::Fixed(125.0)),
+        TableColumn::new(s.stat_send).w(Sizing::Fixed(105.0)),
+        TableColumn::new(s.stat_receive).w(Sizing::Fixed(105.0)),
+        TableColumn::new(s.col_jitter_loss).w(Sizing::Fixed(130.0)),
     ];
     ui.card().w_fill().p(0).children(|ui| {
         ui.table(&columns, state.config.speedtest_history.len())
             .striped()
             .h(220)
-            .empty("No speed tests recorded yet.")
+            .empty(s.empty_speedtest_history)
             .show(|row, i| {
                 let h = &state.config.speedtest_history[i];
                 row.text(&h.target_label).truncate();
-                row.text(format!("{} {}", h.protocol.label(), h.direction.label()))
+                row.text(s.speedtest_mode_label(h.protocol, h.direction))
                     .text_sm()
                     .muted();
                 row.text(format!("{:.1} Mbps", h.send_mbps)).mono();
@@ -202,32 +202,5 @@ pub fn render(ui: &mut Ui<'_>, state: &mut AppState, cmds: &mut Vec<UiCommand>) 
                 .text_sm()
                 .muted();
             });
-    });
-}
-
-fn render_sparkline(ui: &mut Ui<'_>, samples: &[SpeedtestSample]) {
-    let max_val = samples
-        .iter()
-        .map(|s| s.mbps)
-        .fold(1.0_f64, f64::max)
-        .max(1.0);
-    let values: Vec<f32> = samples.iter().map(|s| (s.mbps / max_val) as f32).collect();
-    ui.canvas(Sizing::FILL, Sizing::Fixed(120.0)).paint(move |p| {
-        let (w, h) = p.size();
-        let grid_color = p.theme().border;
-        for frac in [0.25_f32, 0.5, 0.75] {
-            let y = h * frac;
-            p.line((0.0, y), (w, y), 1.0, grid_color);
-        }
-        let accent = rgb(ACCENT_CYAN);
-        let denom = values.len().saturating_sub(1).max(1) as f32;
-        for (i, pair) in values.windows(2).enumerate() {
-            let x1 = (i as f32 / denom) * w;
-            let y1 = h - (pair[0].clamp(0.0, 1.0) * (h - 12.0) + 6.0);
-            let x2 = ((i + 1) as f32 / denom) * w;
-            let y2 = h - (pair[1].clamp(0.0, 1.0) * (h - 12.0) + 6.0);
-            p.line((x1, y1), (x2, y2), 2.5, accent);
-            p.circle((x2, y2), 2.5, 2.5, accent);
-        }
     });
 }

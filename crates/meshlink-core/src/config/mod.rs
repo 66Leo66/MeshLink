@@ -6,7 +6,7 @@ pub mod storage;
 pub use hosted::{HostedConfigFetcher, HostedFetchOutcome, HostedSyncStatus};
 pub use invite::InviteLink;
 pub use schema::{
-    AppConfig, AppPreferences, EasyTierProfileConfig, HostedConfig, LocalOverrides, MeshProfile,
-    ProfileSource, SCHEMA_VERSION, ThemeMode, VntCertMode, VntProfileConfig,
+    AppConfig, AppPreferences, EasyTierProfileConfig, HostedConfig, Language, LocalOverrides,
+    MeshProfile, ProfileSource, SCHEMA_VERSION, ThemeMode, VntCertMode, VntProfileConfig,
 };
 pub use storage::ConfigStorage;

@@ -3452,7 +3452,7 @@ dependencies = [
 
 [[package]]
 name = "meshlink-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3477,7 +3477,7 @@ dependencies = [
 
 [[package]]
 name = "meshlink-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-trait",

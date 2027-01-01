@@ -1,3 +1,4 @@
+pub mod charts;
 pub mod home;
 pub mod nodes;
 pub mod profiles;
@@ -5,15 +6,29 @@ pub mod settings;
 pub mod speedtest;
 
 use crate::controller::{AppController, UiCommand};
+use crate::i18n::{self, ResolvedLang};
 use crate::state::{AppState, Page};
 use crate::theme::{STATUS_CONNECTED, STATUS_CONNECTING, STATUS_DISCONNECTED, STATUS_ERROR};
-use cpui::{
-    App, AppControl, Appearance, Color, IconName, Sizing, Theme, Ui, Window,
-};
+use cpui::{App, AppControl, Appearance, Color, IconName, Sizing, Theme, Ui, Window};
 use cpui_desktop::{Acquired, SingleInstance, Tray, TrayEvent, TrayItem, TrayMenu};
 use meshlink_core::{ConnectionState, ThemeMode};
 
 const IPERF3_DIALOG_KEY: &str = "incoming_iperf3_prompt";
+
+/// Returns whether clicking X on the main window should hide to tray instead of quitting.
+pub fn should_minimize_to_tray(
+    window: Window,
+    force_quit: bool,
+    minimize_pref: bool,
+    has_tray: bool,
+    conn: &ConnectionState,
+) -> bool {
+    window == Window::MAIN
+        && !force_quit
+        && minimize_pref
+        && has_tray
+        && (conn.is_connected() || conn.is_busy())
+}
 
 pub struct MeshLinkApp {
     pub state: AppState,
@@ -22,10 +37,11 @@ pub struct MeshLinkApp {
     pub tray: Option<Tray>,
     tray_tried: bool,
     applied_theme: Option<ThemeMode>,
+    applied_lang: Option<ResolvedLang>,
     pub pending_cmds: Vec<UiCommand>,
     last_dialog_open: bool,
-    hide_main_requested: bool,
-    last_tray_label: String,
+    pub hide_main_requested: bool,
+    last_tray_key: String,
     pub force_quit: bool,
 }
 
@@ -42,10 +58,11 @@ impl MeshLinkApp {
             tray: None,
             tray_tried: false,
             applied_theme: None,
+            applied_lang: None,
             pending_cmds: Vec::new(),
             last_dialog_open: false,
             hide_main_requested: false,
-            last_tray_label: String::new(),
+            last_tray_key: String::new(),
             force_quit: false,
         }
     }
@@ -104,7 +121,8 @@ impl MeshLinkApp {
         if let Some(icon) = make_tray_icon() {
             if let Ok(tray) = Tray::new("io.meshlink.client", &icon) {
                 tray.wake_with(app.waker());
-                tray.set_tooltip("MeshLink");
+                let s = self.state.strings();
+                tray.set_tooltip(&s.tray_tooltip(&self.state.connection));
                 tray.set_menu(&self.build_tray_menu());
                 self.tray = Some(tray);
             }
@@ -112,13 +130,18 @@ impl MeshLinkApp {
     }
 
     fn build_tray_menu(&self) -> TrayMenu {
+        let s = self.state.strings();
         let connected = self.state.connection.is_connected();
-        let toggle_label = if connected { "Disconnect" } else { "Connect" };
+        let toggle_label = if connected {
+            s.tray_disconnect
+        } else {
+            s.tray_connect
+        };
         TrayMenu::new()
-            .item(TrayItem::new("show", "Show MeshLink"))
+            .item(TrayItem::new("show", s.tray_show))
             .item(TrayItem::new("toggle", toggle_label))
             .separator()
-            .item(TrayItem::new("quit", "Quit"))
+            .item(TrayItem::new("quit", s.tray_quit))
     }
 }
 
@@ -154,15 +177,21 @@ pub fn rgb(c: (u8, u8, u8)) -> Color {
 
 impl App for MeshLinkApp {
     fn close_requested(&mut self, window: Window) -> bool {
-        if window == Window::MAIN
-            && !self.force_quit
-            && self.state.config.preferences.minimize_to_tray
-            && self.tray.is_some()
-        {
-            // Hide instead of quitting so mesh stays active in tray.
+        if should_minimize_to_tray(
+            window,
+            self.force_quit,
+            self.state.config.preferences.minimize_to_tray,
+            self.tray.is_some(),
+            &self.state.connection,
+        ) {
             self.hide_main_requested = true;
             self.state.push_log("Minimized to system tray");
             return false;
+        }
+        if window == Window::MAIN {
+            self.force_quit = true;
+            self.queue(UiCommand::Shutdown);
+            self.flush_commands();
         }
         true
     }
@@ -218,21 +247,42 @@ impl App for MeshLinkApp {
         }
 
         self.flush_commands();
-        let conn_label = self.state.connection.label();
+        let lang = self.state.resolved_lang();
+        let s = i18n::strings(lang);
+        let tray_key = format!("{lang:?}|{}", s.connection_label(&self.state.connection));
         if let Some(tray) = &self.tray
-            && self.last_tray_label != conn_label
+            && self.last_tray_key != tray_key
         {
-            self.last_tray_label = conn_label.to_string();
+            self.last_tray_key = tray_key;
             tray.set_menu(&self.build_tray_menu());
-            tray.set_tooltip(&format!("MeshLink — {conn_label}"));
+            tray.set_tooltip(&s.tray_tooltip(&self.state.connection));
         }
 
         if app.windows().is_empty() && self.controller.is_some() {
+            if self.state.connection.is_connected() || self.state.connection.is_busy() {
+                self.queue(UiCommand::Shutdown);
+                self.flush_commands();
+            }
             app.quit();
         }
     }
 
     fn ui(&mut self, ui: &mut Ui<'_>) {
+        // CPUI 0.5.0 calls `ui()` (not `update()`) when `close_requested` returns false.
+        if self.hide_main_requested {
+            self.hide_main_requested = false;
+            ui.hide_window();
+            return;
+        }
+
+        // Apply user-selected language / locale when changed.
+        let desired_lang = self.state.resolved_lang();
+        if self.applied_lang != Some(desired_lang) {
+            self.applied_lang = Some(desired_lang);
+            ui.set_locale(i18n::cpui_locale(desired_lang));
+        }
+        let s = i18n::strings(desired_lang);
+
         // Apply user-selected theme appearance when changed.
         let desired_theme = self.state.theme_mode();
         if self.applied_theme != Some(desired_theme) {
@@ -302,18 +352,18 @@ impl App for MeshLinkApp {
                         });
                         ui.column().gap(1).children(|ui| {
                             ui.heading("MeshLink");
-                            ui.text("Gaming Mesh").text_sm().muted();
+                            ui.text(s.app_subtitle).text_sm().muted();
                         });
                     });
 
                     ui.separator();
 
-                    ui.sidebar_label("MENU");
-                    ui.sidebar_item(&mut self.state.page, Page::Home, "Home")
+                    ui.sidebar_label(s.menu_heading);
+                    ui.sidebar_item(&mut self.state.page, Page::Home, s.nav_home)
                         .icon(IconName::Home);
 
                     let nodes_item = ui
-                        .sidebar_item(&mut self.state.page, Page::Nodes, "Nodes")
+                        .sidebar_item(&mut self.state.page, Page::Nodes, s.nav_nodes)
                         .icon(IconName::Server);
                     if peers_online > 0 {
                         nodes_item.badge(peers_online);
@@ -321,11 +371,11 @@ impl App for MeshLinkApp {
                         let _ = nodes_item.response();
                     }
 
-                    ui.sidebar_item(&mut self.state.page, Page::SpeedTest, "Speed Test")
+                    ui.sidebar_item(&mut self.state.page, Page::SpeedTest, s.nav_speedtest)
                         .icon(IconName::Zap);
-                    ui.sidebar_item(&mut self.state.page, Page::Profiles, "Networks")
+                    ui.sidebar_item(&mut self.state.page, Page::Profiles, s.nav_profiles)
                         .icon(IconName::Globe);
-                    ui.sidebar_item(&mut self.state.page, Page::Settings, "Settings")
+                    ui.sidebar_item(&mut self.state.page, Page::Settings, s.nav_settings)
                         .icon(IconName::Settings);
 
                     ui.spacer();
@@ -336,7 +386,9 @@ impl App for MeshLinkApp {
                             ui.canvas(Sizing::Fixed(10.0), Sizing::Fixed(10.0)).paint(move |p| {
                                 p.circle((5.0, 5.0), 3.0, 3.0, rgb(status_rgb));
                             });
-                            ui.text(self.state.connection.label()).text_sm().font_weight(cpui::FontWeight::BOLD);
+                            ui.text(s.connection_label(&self.state.connection))
+                                .text_sm()
+                                .font_weight(cpui::FontWeight::BOLD);
                         });
                         ui.text(self.state.active_engine().display_name())
                             .text_sm()
@@ -365,29 +417,29 @@ impl App for MeshLinkApp {
         if let Some(prompt) = self.state.incoming_prompt.clone() {
             let mut decision: Option<bool> = None;
             ui.dialog(IPERF3_DIALOG_KEY).w(420).children(|ui| {
-                ui.heading("Incoming Speed Test Request");
-                ui.text(format!(
-                    "{} ({}) wants to run a bandwidth test with you.",
-                    prompt.request.requester_nickname, prompt.request.requester_ip
+                ui.heading(s.iperf_dialog_title);
+                ui.text(s.iperf_request_desc(
+                    &prompt.request.requester_nickname,
+                    &prompt.request.requester_ip.to_string(),
                 ))
                 .muted();
                 ui.separator();
                 ui.description_list().children(|list| {
-                    list.item("Protocol")
+                    list.item(s.iperf_field_protocol)
                         .text(prompt.request.protocol.label());
-                    list.item("Direction")
-                        .text(prompt.request.direction.label());
-                    list.item("Duration")
-                        .text(format!("{} seconds", prompt.request.duration_secs));
-                    list.item("Streams")
+                    list.item(s.iperf_field_direction)
+                        .text(s.direction_label(prompt.request.direction));
+                    list.item(s.iperf_field_duration)
+                        .text(s.seconds_label(prompt.request.duration_secs));
+                    list.item(s.iperf_field_streams)
                         .text(prompt.request.parallel_streams);
                 });
                 ui.row().gap(10).children(|ui| {
                     ui.spacer();
-                    if ui.button("Decline").outline().clicked() {
+                    if ui.button(s.btn_decline).outline().clicked() {
                         decision = Some(false);
                     }
-                    if ui.button("Accept").primary().icon(IconName::Check).clicked() {
+                    if ui.button(s.btn_accept).primary().icon(IconName::Check).clicked() {
                         decision = Some(true);
                     }
                 });

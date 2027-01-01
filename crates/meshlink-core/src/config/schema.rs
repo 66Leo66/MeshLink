@@ -370,13 +370,24 @@ pub enum ThemeMode {
     Light,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Language {
+    #[default]
+    Auto,
+    En,
+    ZhCn,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppPreferences {
     #[serde(default = "default_nickname")]
     pub nickname: String,
     #[serde(default)]
+    pub language: Language,
+    #[serde(default)]
     pub theme: ThemeMode,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub minimize_to_tray: bool,
     #[serde(default = "default_true")]
     pub lan_broadcast_forward: bool,
@@ -390,8 +401,9 @@ impl Default for AppPreferences {
     fn default() -> Self {
         Self {
             nickname: default_nickname(),
+            language: Language::Auto,
             theme: ThemeMode::Dark,
-            minimize_to_tray: true,
+            minimize_to_tray: false,
             lan_broadcast_forward: true,
             rpc_port: DEFAULT_RPC_PORT,
             auto_apply_hosted_updates: true,

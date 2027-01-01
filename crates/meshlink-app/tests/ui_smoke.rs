@@ -1,15 +1,19 @@
-use cpui::{Context, Offscreen, Theme};
-use meshlink_app::state::{AppState, NodesTab, Page, PendingIperf3Prompt};
+use cpui::{Context, Offscreen, Theme, Window};
+use meshlink_app::state::{AppState, MetricPoint, NodesTab, Page, PendingIperf3Prompt};
+use meshlink_app::ui::should_minimize_to_tray;
 use meshlink_app::MeshLinkApp;
 use meshlink_core::{
-    AppConfig, ConnectionState, EngineKind, HostedConfig, IncomingIperf3Request, MeshProfile,
-    MeshSnapshot, NodeInfo, RouteHop, RoutePath, ServerInfo, SpeedtestDirection,
-    SpeedtestProtocol, SpeedtestSample, SpeedtestSummary, TrafficStats,
+    AppConfig, ConnectionState, EngineKind, HostedConfig, IncomingIperf3Request, InviteLink,
+    Language, MeshProfile, MeshSnapshot, NodeInfo, RouteHop, RoutePath, ServerInfo,
+    SpeedtestDirection, SpeedtestProtocol, SpeedtestSample, SpeedtestSummary, TrafficStats,
 };
+use std::collections::VecDeque;
 use std::net::Ipv4Addr;
+use std::time::{Duration, Instant};
 
-fn sample_state() -> AppState {
+fn sample_state(lang: Language) -> AppState {
     let mut cfg = AppConfig::default();
+    cfg.preferences.language = lang;
     let profile = MeshProfile::new_manual(HostedConfig::default());
     let id = cfg.upsert_profile(profile);
     cfg.active_profile_id = Some(id);
@@ -55,7 +59,7 @@ fn sample_state() -> AppState {
                 packet_loss_pct: Some(0.0),
                 traffic: TrafficStats::default(),
                 engine_version: "v2.7.2".to_string(),
-                meshlink_version: Some("0.1.0".to_string()),
+                meshlink_version: Some("0.2.0".to_string()),
                 disallowed_as_relay: false,
             },
             NodeInfo {
@@ -77,15 +81,15 @@ fn sample_state() -> AppState {
                 reverse_route: Some(RoutePath::Direct),
                 latency_ms: Some(24.0),
                 jitter_ms: Some(2.1),
-                packet_loss_pct: Some(0.0),
+                packet_loss_pct: Some(1.2),
                 traffic: TrafficStats {
                     tx_bytes: 1_500_000,
                     rx_bytes: 2_800_000,
-                    tx_bps: 0,
-                    rx_bps: 0,
+                    tx_bps: 180_000,
+                    rx_bps: 420_000,
                 },
                 engine_version: "v2.7.2".to_string(),
-                meshlink_version: Some("0.1.0".to_string()),
+                meshlink_version: Some("0.2.0".to_string()),
                 disallowed_as_relay: false,
             },
         ],
@@ -108,56 +112,65 @@ fn sample_state() -> AppState {
         SpeedtestSample { elapsed_secs: 4.0, mbps: 188.0 },
     ];
     state.speedtest.latest_result = state.config.speedtest_history.first().cloned();
+    let sample_hist: VecDeque<MetricPoint> = (0..20)
+        .map(|i| MetricPoint {
+            upload_bps: 80_000.0 + (i as f64) * 18_000.0,
+            download_bps: 220_000.0 + ((i % 5) as f64) * 90_000.0,
+            latency_ms: Some(20.0 + ((i % 4) as f64) * 6.0),
+            loss_pct: Some(if i == 11 { 4.5 } else if i == 15 { 1.0 } else { 0.0 }),
+        })
+        .collect();
+    state.mesh_history = sample_hist.clone();
+    state.peer_history.insert("200".to_string(), sample_hist);
     state.push_log("Connected to Friday Squad LAN");
     state
 }
 
 #[test]
-fn all_pages_and_incoming_dialog_render_offscreen_without_panicking() {
-    let mut target = Offscreen::new(1060.0, 700.0, 1.0).expect("offscreen target");
-    let mut ctx = Context::new(Theme::dark());
-    let mut app = MeshLinkApp::new_headless(sample_state());
+fn all_pages_and_incoming_dialog_render_in_en_and_zh_cn() {
+    for lang in [Language::En, Language::ZhCn] {
+        let mut target = Offscreen::new(1060.0, 700.0, 1.0).expect("offscreen target");
+        let mut ctx = Context::new(Theme::dark());
+        let mut app = MeshLinkApp::new_headless(sample_state(lang));
 
-    let pages = [
-        Page::Home,
-        Page::Nodes,
-        Page::SpeedTest,
-        Page::Profiles,
-        Page::Settings,
-    ];
-    for page in pages {
-        app.state.page = page;
+        for page in [
+            Page::Home,
+            Page::Nodes,
+            Page::SpeedTest,
+            Page::Profiles,
+            Page::Settings,
+        ] {
+            app.state.page = page;
+            ctx.frame(&mut target, &mut app);
+        }
+
+        // Exercise Servers tab on Nodes page
+        app.state.page = Page::Nodes;
+        app.state.nodes_tab = NodesTab::Servers;
         ctx.frame(&mut target, &mut app);
+
+        // Exercise incoming iperf3 approval dialog
+        app.state.page = Page::Home;
+        app.state.incoming_prompt = Some(PendingIperf3Prompt {
+            request: IncomingIperf3Request {
+                test_id: "test-123".to_string(),
+                requester_nickname: "Alice".to_string(),
+                requester_ip: Ipv4Addr::new(10, 126, 126, 2),
+                protocol: SpeedtestProtocol::Udp,
+                direction: SpeedtestDirection::Bidir,
+                duration_secs: 5,
+                parallel_streams: 2,
+                udp_bitrate_bps: Some(50_000_000),
+            },
+            seconds_left: 25,
+        });
+        ctx.frame(&mut target, &mut app);
+        assert!(!target.snapshot().pixels.is_empty());
     }
-
-    // Exercise Servers tab on Nodes page
-    app.state.page = Page::Nodes;
-    app.state.nodes_tab = NodesTab::Servers;
-    ctx.frame(&mut target, &mut app);
-
-    // Exercise incoming iperf3 approval dialog
-    app.state.page = Page::Home;
-    app.state.incoming_prompt = Some(PendingIperf3Prompt {
-        request: IncomingIperf3Request {
-            test_id: "test-123".to_string(),
-            requester_nickname: "Alice".to_string(),
-            requester_ip: Ipv4Addr::new(10, 126, 126, 2),
-            protocol: SpeedtestProtocol::Udp,
-            direction: SpeedtestDirection::Bidir,
-            duration_secs: 5,
-            parallel_streams: 2,
-            udp_bitrate_bps: Some(50_000_000),
-        },
-        seconds_left: 25,
-    });
-    ctx.frame(&mut target, &mut app);
-    assert!(!target.snapshot().pixels.is_empty());
 }
 
 #[test]
 fn user_vnt_invite_profile_renders_without_panicking() {
-    use meshlink_core::InviteLink;
-
     const USER_INVITE: &str = "meshlink://v1/eyJraW5kIjoiaW5saW5lIiwiY29uZmlnIjp7InNjaGVtYV92ZXJzaW9uIjoxLCJwcm9maWxlX2lkIjoiMzcwNjAwNjAtNjE1My00NjM0LWEzNDktZDY4OTRmZDIzM2QyIiwibmFtZSI6IlZOVC1HYW1lIiwiZGVzY3JpcHRpb24iOiIiLCJyZXZpc2lvbiI6MSwidXBkYXRlZF9hdCI6bnVsbCwiZW5naW5lIjoidm50IiwicG9sbF9pbnRlcnZhbF9zZWNzIjozMDAsInJwY19wb3J0IjoyNzQyMCwiZWFzeXRpZXIiOnsibmV0d29ya19uYW1lIjoibWVzaGxpbmstZ2FtaW5nIiwibmV0d29ya19zZWNyZXQiOiIiLCJwZWVycyI6W10sImRoY3AiOnRydWUsImlwdjRfY2lkciI6IjEwLjEyNi4xMjYuMC8yNCIsImxpc3RlbmVycyI6WyJ0Y3A6Ly8wLjAuMC4wOjExMDEwIiwidWRwOi8vMC4wLjAuMDoxMTAxMCJdLCJlbmFibGVfa2NwX3Byb3h5IjpmYWxzZSwiZW5hYmxlX3F1aWNfcHJveHkiOmZhbHNlLCJkaXNhYmxlX3AycCI6ZmFsc2UsImxhdGVuY3lfZmlyc3QiOnRydWUsImVuYWJsZV9lbmNyeXB0aW9uIjp0cnVlLCJtdHUiOjEzODB9LCJ2bnQiOnsibmV0d29ya19jb2RlIjoiMDVkOTVkMzMiLCJzZXJ2ZXJfYWRkcnMiOlsidm50Mi5ydXN0dm50LmNvbToyOTg3MiJdLCJwYXNzd29yZCI6IiIsImNlcnRfbW9kZSI6Imluc2VjdXJlIiwidWRwX3N0dW4iOltdLCJ0Y3Bfc3R1biI6W10sImNvbXByZXNzIjpmYWxzZSwiZmVjIjpmYWxzZSwibXR1IjoxMzgwfX19";
 
     let InviteLink::Inline { config } = InviteLink::parse(USER_INVITE).unwrap() else {
@@ -176,4 +189,104 @@ fn user_vnt_invite_profile_renders_without_panicking() {
         ctx.frame(&mut target, &mut app);
     }
     assert!(!target.snapshot().pixels.is_empty());
+}
+
+#[test]
+fn record_snapshot_computes_deltas_without_initial_spike_and_clears() {
+    let mut state = AppState::new(AppConfig::default());
+    let base = Instant::now();
+
+    let mut snap1 = MeshSnapshot {
+        nodes: vec![NodeInfo {
+            id: "peer-1".to_string(),
+            hostname: "alice".to_string(),
+            nickname: None,
+            virtual_ip: Some(Ipv4Addr::new(10, 0, 0, 2)),
+            is_self: false,
+            is_online: true,
+            nat_type: "FullCone".to_string(),
+            route: RoutePath::Direct,
+            reverse_route: None,
+            latency_ms: Some(25.0),
+            jitter_ms: None,
+            packet_loss_pct: Some(0.0),
+            traffic: TrafficStats {
+                tx_bytes: 1_000_000,
+                rx_bytes: 5_000_000,
+                tx_bps: 0,
+                rx_bps: 0,
+            },
+            engine_version: "v2.7.2".to_string(),
+            meshlink_version: None,
+            disallowed_as_relay: false,
+        }],
+        ..Default::default()
+    };
+
+    state.record_snapshot(&mut snap1, base);
+    assert_eq!(snap1.nodes[0].traffic.tx_bps, 0);
+    assert_eq!(snap1.nodes[0].traffic.rx_bps, 0);
+    assert_eq!(state.mesh_history.back().unwrap().upload_bps, 0.0);
+
+    let mut snap2 = snap1.clone();
+    snap2.nodes[0].traffic.tx_bytes = 1_200_000;
+    snap2.nodes[0].traffic.rx_bytes = 5_800_000;
+    snap2.nodes[0].latency_ms = Some(30.0);
+    snap2.nodes[0].packet_loss_pct = Some(2.5);
+    state.record_snapshot(&mut snap2, base + Duration::from_secs(2));
+
+    assert_eq!(snap2.nodes[0].traffic.tx_bps, 100_000);
+    assert_eq!(snap2.nodes[0].traffic.rx_bps, 400_000);
+    let last = state.mesh_history.back().unwrap();
+    assert_eq!(last.upload_bps, 100_000.0);
+    assert_eq!(last.download_bps, 400_000.0);
+    assert_eq!(last.latency_ms, Some(30.0));
+    assert_eq!(last.loss_pct, Some(2.5));
+
+    state.clear_metrics();
+    assert!(state.mesh_history.is_empty());
+    assert!(state.peer_history.is_empty());
+    assert!(state.prev_peer_bytes.is_empty());
+}
+
+#[test]
+fn close_button_only_minimizes_when_connected_and_enabled() {
+    let connected = ConnectionState::Connected {
+        engine: EngineKind::EasyTier,
+        virtual_ip: Some(Ipv4Addr::new(10, 0, 0, 1)),
+    };
+    let disconnected = ConnectionState::Disconnected;
+
+    // Default pref is false -> always close
+    assert!(!should_minimize_to_tray(
+        Window::MAIN,
+        false,
+        false,
+        true,
+        &connected
+    ));
+    // Disconnected -> always close even if pref is true
+    assert!(!should_minimize_to_tray(
+        Window::MAIN,
+        false,
+        true,
+        true,
+        &disconnected
+    ));
+    // Force quit -> always close
+    assert!(!should_minimize_to_tray(
+        Window::MAIN,
+        true,
+        true,
+        true,
+        &connected
+    ));
+    // Connected + pref enabled + tray present -> minimize
+    assert!(should_minimize_to_tray(
+        Window::MAIN,
+        false,
+        true,
+        true,
+        &connected
+    ));
 }

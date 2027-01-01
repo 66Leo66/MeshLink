@@ -7,8 +7,8 @@ pub mod speedtest;
 
 pub use config::{
     AppConfig, AppPreferences, ConfigStorage, EasyTierProfileConfig, HostedConfig,
-    HostedConfigFetcher, HostedFetchOutcome, HostedSyncStatus, InviteLink, LocalOverrides,
-    MeshProfile, ProfileSource, ThemeMode, VntCertMode, VntProfileConfig,
+    HostedConfigFetcher, HostedFetchOutcome, HostedSyncStatus, InviteLink, Language,
+    LocalOverrides, MeshProfile, ProfileSource, ThemeMode, VntCertMode, VntProfileConfig,
 };
 pub use engine::{EngineManager, EngineStartSpec, MeshEngine};
 pub use model::{

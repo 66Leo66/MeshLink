@@ -262,8 +262,9 @@ impl AppController {
                     } else if matches!(conn, ConnectionState::Disconnected) {
                         state.local_virtual_ip = None;
                         state.snapshot = MeshSnapshot::default();
+                        state.clear_metrics();
                     }
-                    state.status_message = conn.label().to_string();
+                    state.status_message = state.strings().connection_label(&conn).to_string();
                     state.connection = conn;
                 }
                 UiUpdate::Snapshot(mut snap) => {
@@ -287,6 +288,7 @@ impl AppController {
                     if snap.local_virtual_ip.is_some() {
                         state.local_virtual_ip = snap.local_virtual_ip;
                     }
+                    state.record_snapshot(&mut snap, Instant::now());
                     *self.local_snapshot_shared.lock().unwrap() = snap.clone();
                     state.snapshot = snap;
                 }

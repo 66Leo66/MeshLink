@@ -1,11 +1,12 @@
 use crate::controller::UiCommand;
 use crate::state::{AppState, Page, format_latency};
 use crate::theme::{STATUS_CONNECTED, STATUS_CONNECTING, STATUS_DISCONNECTED, STATUS_ERROR};
-use crate::ui::rgb;
+use crate::ui::{charts, rgb};
 use cpui::{IconName, Sizing, Tone, Ui};
-use meshlink_core::{ConnectionState, HostedSyncStatus};
+use meshlink_core::ConnectionState;
 
 pub fn render(ui: &mut Ui<'_>, state: &mut AppState, cmds: &mut Vec<UiCommand>) {
+    let s = state.strings();
     let status_color = match &state.connection {
         ConnectionState::Connected { .. } => STATUS_CONNECTED,
         ConnectionState::Connecting { .. } | ConnectionState::Disconnecting { .. } => {
@@ -18,9 +19,8 @@ pub fn render(ui: &mut Ui<'_>, state: &mut AppState, cmds: &mut Vec<UiCommand>) 
     // Page header
     ui.row().w_fill().items_center().children(|ui| {
         ui.column().gap(2).children(|ui| {
-            ui.title("Home");
-            ui.text("One-click private LAN mesh for playing with friends.")
-                .muted();
+            ui.title(s.nav_home);
+            ui.text(s.home_subtitle).muted();
         });
         ui.spacer();
         let engine = state.active_engine();
@@ -31,7 +31,6 @@ pub fn render(ui: &mut Ui<'_>, state: &mut AppState, cmds: &mut Vec<UiCommand>) 
     // Hero connect card
     ui.card().w_fill().p(28).gap(18).children(|ui| {
         ui.row().w_fill().items_center().gap(24).children(|ui| {
-            // Visual glowing status ring
             let ring_color = status_color;
             ui.canvas(Sizing::Fixed(92.0), Sizing::Fixed(92.0)).paint(move |p| {
                 p.circle((46.0, 46.0), 40.0, 6.0, rgb(ring_color).alpha(0.18));
@@ -40,26 +39,27 @@ pub fn render(ui: &mut Ui<'_>, state: &mut AppState, cmds: &mut Vec<UiCommand>) 
             });
 
             ui.column().gap(6).children(|ui| {
-                ui.title(state.connection.label());
+                ui.title(s.connection_label(&state.connection));
                 ui.heading(state.active_profile_name()).muted();
                 if let ConnectionState::Error { message } = &state.connection {
                     ui.text(message).text_sm().text_color(rgb(STATUS_ERROR));
                 } else if let Some(ip) = state.local_virtual_ip {
                     ui.row().gap(8).items_center().children(|ui| {
-                        ui.text(format!("Virtual IP: {ip}")).mono().font_weight(cpui::FontWeight::BOLD);
+                        ui.text(format!("{}: {ip}", s.home_virtual_ip_prefix))
+                            .mono()
+                            .font_weight(cpui::FontWeight::BOLD);
                         ui.copy_button(ip).small();
                     });
                 } else {
-                    ui.text("Ready to join your friends' mesh network.").text_sm().muted();
+                    ui.text(s.home_ready_hint).text_sm().muted();
                 }
             });
 
             ui.spacer();
 
-            // Primary one-click CTA
             if state.connection.is_connected() {
                 if ui
-                    .button("Disconnect")
+                    .button(s.btn_disconnect)
                     .danger()
                     .large()
                     .icon(IconName::Power)
@@ -71,7 +71,7 @@ pub fn render(ui: &mut Ui<'_>, state: &mut AppState, cmds: &mut Vec<UiCommand>) 
                 let busy = state.connection.is_busy();
                 let has_profile = state.config.active_profile().is_some();
                 if ui
-                    .button(if busy { "Connecting…" } else { "Connect" })
+                    .button(if busy { s.btn_connecting } else { s.btn_connect })
                     .primary()
                     .large()
                     .icon(IconName::Power)
@@ -88,43 +88,45 @@ pub fn render(ui: &mut Ui<'_>, state: &mut AppState, cmds: &mut Vec<UiCommand>) 
     // Summary stats row
     ui.row().w_fill().gap(14).children(|ui| {
         ui.card().w_fill().p(16).children(|ui| {
-            ui.statistic("Peers Online", state.online_peer_count())
-                .change("in mesh", Tone::Accent);
+            ui.statistic(s.stat_peers_online, state.online_peer_count())
+                .change(s.stat_in_mesh, Tone::Accent);
         });
         ui.card().w_fill().p(16).children(|ui| {
-            ui.statistic("Avg Latency", format_latency(state.avg_latency_ms()));
+            ui.statistic(s.stat_avg_latency, format_latency(state.avg_latency_ms()));
         });
         ui.card().w_fill().p(16).children(|ui| {
-            let sync_label = match &state.hosted_status {
-                HostedSyncStatus::NotHosted => "Local Profile",
-                HostedSyncStatus::Synced { .. } => "Synced",
-                HostedSyncStatus::UpToDate { .. } => "Up to Date",
-                HostedSyncStatus::UpdateAvailable { .. } => "Update Ready",
-                HostedSyncStatus::Failed { .. } => "Sync Error",
-            };
-            ui.statistic("Hosted Config", sync_label);
+            ui.statistic(
+                s.stat_hosted_config,
+                s.hosted_status_label(&state.hosted_status),
+            );
         });
     });
+
+    // Live traffic + ping/loss graphs when connected (keeps Home clean when idle).
+    if state.connection.is_connected() {
+        ui.row().w_fill().gap(14).children(|ui| {
+            charts::render_traffic_card(ui, s.chart_traffic, &state.mesh_history, false, s);
+            charts::render_quality_card(ui, s.chart_ping_loss, &state.mesh_history, false, s);
+        });
+    }
 
     // Quick join invite bar
     ui.card().w_fill().p(20).gap(12).children(|ui| {
         ui.row().items_center().gap(8).children(|ui| {
             ui.icon(IconName::Link).size(16);
-            ui.heading("Quick Join");
+            ui.heading(s.quick_join_title);
             ui.spacer();
-            if ui.button("Manage Networks").ghost().small().clicked() {
+            if ui.button(s.quick_join_manage).ghost().small().clicked() {
                 state.page = Page::Profiles;
             }
         });
-        ui.text("Paste a friend's meshlink:// invite link or hosted config URL to join instantly.")
-            .text_sm()
-            .muted();
+        ui.text(s.quick_join_desc).text_sm().muted();
         ui.row().w_fill().gap(10).children(|ui| {
             ui.text_input(&mut state.quick_invite_input)
-                .placeholder("meshlink://v1/... or https://example.com/meshlink.toml");
+                .placeholder(s.quick_join_placeholder);
             let empty = state.quick_invite_input.trim().is_empty();
             if ui
-                .button("Import")
+                .button(s.btn_import)
                 .primary()
                 .icon(IconName::Plus)
                 .loading(state.sync_in_flight)

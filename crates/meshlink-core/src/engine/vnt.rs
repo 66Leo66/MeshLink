@@ -267,7 +267,9 @@ impl MeshEngine for VntEngine {
                 })
                 .unwrap_or_default();
 
-            let loss_pct = api.packet_loss_info(&vip).map(|l| l.loss_rate as f64);
+            let loss_pct = api
+                .packet_loss_info(&vip)
+                .map(|l| (l.loss_rate * 100.0).clamp(0.0, 100.0));
             let latency_ms = api.get_rtt(&vip).map(|rtt| rtt as f64);
             let nat_type = api
                 .peer_nat_info(&vip)
